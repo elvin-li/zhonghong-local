@@ -15,6 +15,11 @@
 
 [中文说明](#-为什么需要-zhonghong-local) · [HACS 安装](#-安装步骤) · [配置指南](#️-图形化配置指南) · [English Documentation](#-english-documentation)
 
+> [!IMPORTANT]
+> **适用与不适用型号说明**
+> - **适用型号**：带网口、支持中弘原生本地 V2.37 二进制协议（UDP `43708` / TCP `9999`）的网关（如 **B17** / `Keil-EWEB` 本地版固件等）。
+> - **不适用型号**：**中弘 B19 米家 Wi-Fi / 蓝牙 Mesh 版**（如 `qdhkl.gateway.b19`、`b19m`、`b19p`、`b19s` 等，固件形如 `2.2.9_0001`）。这类设备走小米 MIoT / miio（UDP `54321`）或蓝牙 Mesh 协议，并未开放 `43708` / `9999` 端口（`ping` 通仅代表 ICMP 在线，不代表端口开放），请直接使用米家生态集成（如 **UniHome**、Xiaomi Home、Xiaomi Miot Auto）接入；另不含仅开放网页 HTTP `:80` 或 Modbus `:502` 的早期 / OEM 非标准型号。
+
 ---
 
 ## 🚀 为什么需要 `zhonghong-local`？
@@ -117,6 +122,7 @@
 - **提示“无法连接到中弘网关 (`cannot_connect`)”**：
   1. 确认 Home Assistant 与中弘网关处于同一局域网（或跨 VLAN 已放行 `UDP 43708` / `TCP 9999`）。
   2. 若之前启用了 Home Assistant 内置 YAML 版 `zhong_hong` 集成且使用 `TCP 9999`，请先注释移除旧配置——推荐直接改用本集成的 **`UDP 43708`** 模式，完全不受单 TCP 连接限制。
+  3. 确认你的网关不是 **B19 米家 Wi-Fi / 蓝牙 Mesh 版**（如 `qdhkl.gateway.b19` / `b19m` / `b19p` / `b19s`）或仅支持 HTTP `:80` / Modbus `:502` 的定制 OEM 型号——这些型号不开放中弘 `UDP 43708` / `TCP 9999` 本地二进制协议，请改用米家生态集成（如 **UniHome**、Xiaomi Home、Xiaomi Miot Auto）接入。
 - **部分室内机显示“不可用 (`unavailable`)”**：
   说明网关 RS-485 总线（`0x50/0x02`）汇报该内机当前断电或离线（`online = 0x02`）。待室内机恢复供电通信后将自动恢复在线。
 
@@ -125,6 +131,9 @@
 ## 🌐 English Documentation
 
 **ZhongHong Local VRF (`zhonghong_local`)** is a clean-room, zero-dependency (`"requirements": []`), **`<1 ms` local LAN** Home Assistant custom integration for **ZhongHong (中弘/中宏) VRF central air-conditioning gateways**.
+
+> [!IMPORTANT]
+> **Compatibility Notice:** Mijia Wi-Fi / BLE Mesh **B19** gateways (such as `qdhkl.gateway.b19`, `b19m`, `b19p`, `b19s` with firmware like `2.2.9_0001`) are **not supported**. They speak Xiaomi MIoT / miio (UDP `54321`) or BLE Mesh instead of ZhongHong binary UDP `43708` / TCP `9999` (ICMP `ping` succeeding does not mean those ports are open) — integrate them through a Xiaomi / Mijia integration (e.g., **UniHome** or **Xiaomi Home**) instead. Legacy/OEM variants exposing only HTTP `:80` or Modbus `:502` are also excluded.
 
 ### Why `zhonghong-local`?
 
