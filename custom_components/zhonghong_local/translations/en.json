@@ -1,0 +1,96 @@
+{
+  "title": "ZhongHong Local VRF",
+  "config": {
+    "step": {
+      "user": {
+        "title": "ZhongHong Local VRF",
+        "description": "Connect directly to your ZhongHong (中弘/中宏) VRF central air-conditioning gateway over local UDP (:43708) or TCP (:9999) with zero cloud dependencies.",
+        "data": {
+          "host": "Gateway IP or hostname",
+          "transport": "Local transport protocol",
+          "port": "Port (0 = protocol default)",
+          "gateway_addr": "Gateway address (0 = auto-detect)",
+          "unit_names": "Optional indoor unit names"
+        },
+        "data_description": {
+          "host": "Local IP address of the ZhongHong VRF gateway, e.g. 10.0.0.9.",
+          "transport": "UDP 43708 is recommended and works on all Keil-EWEB / B17 firmwares (<1 ms RTT). If unsure, wrong mode auto-falls back during verification.",
+          "port": "Leave 0 to use 43708 for UDP or 9999 for TCP.",
+          "gateway_addr": "Leave 0 to detect gateway address byte automatically (0 or 1).",
+          "unit_names": "Optional one-per-line mapping such as 1-1=Dining Room AC. Indoor units are also discovered automatically from the VRF bus."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to reach the ZhongHong VRF gateway over UDP (:43708) or TCP (:9999). Verify power, LAN connectivity, and gateway IP.",
+      "invalid_host": "Please enter a valid IPv4/IPv6 address or hostname (without port or URL prefix).",
+      "invalid_unit_names": "Invalid unit name format. Use one outdoor-indoor=Name pair per line, e.g. 1-1=Dining Room AC."
+    },
+    "abort": {
+      "already_configured": "This ZhongHong VRF gateway is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "ZhongHong Local VRF Options",
+        "description": "Update gateway connection parameters or customize indoor unit room names.",
+        "data": {
+          "host": "Gateway IP or hostname",
+          "transport": "Local transport protocol",
+          "port": "Port (0 = protocol default)",
+          "gateway_addr": "Gateway address (0 = auto-detect)",
+          "unit_names": "Optional indoor unit names"
+        },
+        "data_description": {
+          "host": "Local IP address of the ZhongHong VRF gateway, e.g. 10.0.0.9.",
+          "transport": "UDP 43708 is recommended (<1 ms RTT, no single-client TCP lock-out).",
+          "port": "Leave 0 to use 43708 for UDP or 9999 for TCP.",
+          "gateway_addr": "Leave 0 to detect gateway address byte automatically.",
+          "unit_names": "One per line, e.g. 1-1=Dining Room AC. Room prefixes automatically populate Home Assistant suggested areas."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to reach the ZhongHong VRF gateway with the new settings.",
+      "invalid_host": "Please enter a valid IPv4/IPv6 address or hostname.",
+      "invalid_unit_names": "Invalid unit name format. Use outdoor-indoor=Name per line, e.g. 1-1=Dining Room AC."
+    }
+  },
+  "selector": {
+    "transport": {
+      "options": {
+        "udp": "UDP 43708 (Recommended — all Keil-EWEB / B17 firmwares, <1 ms RTT)",
+        "tcp": "TCP 9999 (Persistent push socket — single client only)"
+      }
+    }
+  },
+  "entity": {
+    "climate": {
+      "zhonghong_vrf": {
+        "state_attributes": {
+          "fan_mode": {
+            "state": {
+              "auto": "Auto",
+              "breeze": "Breeze",
+              "diffuse": "Diffuse",
+              "low": "Low",
+              "medium_low": "Medium low",
+              "medium": "Medium",
+              "medium_high": "Medium high",
+              "high": "High"
+            }
+          }
+        }
+      }
+    },
+    "sensor": {
+      "fault_code": {
+        "name": "Fault code"
+      },
+      "gateway_rtt": {
+        "name": "Gateway RTT"
+      }
+    }
+  }
+}

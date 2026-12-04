@@ -1,0 +1,188 @@
+"""Unit tests for ZhongHong V2.37 / B17 wire protocol framing, CRC, and naming helpers."""
+from __future__ import annotations
+
+import pytest
+
+from custom_components.zhonghong_local import protocol as P
+from custom_components.zhonghong_local.client import InvalidHostError, validate_host
+from custom_components.zhonghong_local.const import (
+    format_unit_names,
+    infer_suggested_area,
+    parse_unit_names,
+)
+from tests.fake_gateway import FakeUnit, bus_frame, status_frame
+
+
+def test_frame_builders_and_checksums() -> None:
+    assert P.query_all(1) == bytes([0x01, 0x50, 0xFF, 0xFF, 0xFF, 0xFF, 0x4D])
+    assert P.query_all(0) == bytes([0x00, 0x50, 0xFF, 0xFF, 0xFF, 0xFF, 0x4C])
+    assert P.query_bus(1) == bytes([0x01, 0x50, 0x02, 0xFF, 0xFF, 0xFF, 0x50])
+    assert P.query_bus(0) == bytes([0x00, 0x50, 0x02, 0xFF, 0xFF, 0xFF, 0x4F])
+    assert P.query_gateway_id() == bytes([0xFF, 0xB0, 0x00, 0x00, 0x00, 0x00, 0xAF])
+    assert P.query_one(1, 1, 2) == bytes([0x01, 0x50, 0x01, 0x01, 0x01, 0x02, 0x56])
+    assert P.command(1, P.FN_POWER, 1, 1, 3) == bytes([0x01, 0x31, 0x01, 0x01, 0x01, 0x03, 0x38])
+    assert P.command(0, P.FN_TARGET, 26, 1, 6) == bytes([0x00, 0x32, 0x1A, 0x01, 0x01, 0x06, 0x54])
+    assert P.command(0, P.FN_FAN, 0x06, 1, 1) == bytes([0x00, 0x34, 0x06, 0x01, 0x01, 0x01, 0x3D])
+    assert P.command(0, P.FN_SWING, 0x0F, 1, 1) == bytes([0x00, 0x35, 0x0F, 0x01, 0x01, 0x01, 0x47])
+
+
+@pytest.mark.parametrize(
+    "bad_call",
+    [
+        lambda: P.command(1, 0x99, 1, 1, 1),
+        lambda: P.command(1, P.FN_POWER, 256, 1, 1),
+        lambda: P.command(1, P.FN_POWER, 1, -1, 1),
+        lambda: P.build(1, P.FN_STATUS, True, 1),
+    ],
+)
+def test_builders_reject_invalid_values(bad_call) -> None:
+    with pytest.raises(P.ZhongHongProtocolError):
+        bad_call()
+
+
+def test_stream_reader_byte_by_byte_and_power_bit() -> None:
+    units = [
+        FakeUnit(1, 1, on=3, target=22, mode=P.MODE_HEAT, fan=0x02, room=19),
+        FakeUnit(1, 2, on=0, target=26, mode=P.MODE_COOL, fan=0x01, room=28, error=5),
+    ]
+    raw = status_frame(1, P.ST_ALL, units)
+    reader = P.FrameReader(1)
+    decoded: list[P.Frame] = []
+    for b in raw:
+        decoded.extend(reader.feed(bytes([b])))
+
+    assert len(decoded) == 1
+    assert reader.pending == 0
+    statuses = decoded[0].statuses()
+    assert [s.addr for s in statuses] == [(1, 1), (1, 2)]
+    assert statuses[0].on is True
+    assert statuses[0].target == 22
+    assert statuses[0].mode == P.MODE_HEAT
+    assert statuses[0].room == 19
+    assert statuses[1].on is False
+    assert statuses[1].error == 5
+    assert decoded[0].presence() == []
+    assert decoded[0].addresses() == []
+
+
+def test_bus_presence_and_control_echo_frames() -> None:
+    reader = P.FrameReader(0)
+    wire = bus_frame(0, [FakeUnit(1, 1), FakeUnit(2, 7, online=P.ONLINE_OFF)]) + P.command(
+        0, P.FN_MODE, P.MODE_FAN_ONLY, 2, 7
+    )
+    frames = reader.feed(wire)
+    assert len(frames) == 2
+    assert [(p.addr, p.online) for p in frames[0].presence()] == [
+        ((1, 1), P.ONLINE_OK),
+        ((2, 7), P.ONLINE_OFF),
+    ]
+    assert frames[0].statuses() == []
+    assert frames[1].function == P.FN_MODE
+    assert frames[1].control == P.MODE_FAN_ONLY
+    assert frames[1].addresses() == [(2, 7)]
+    assert frames[1].raw == P.command(0, P.FN_MODE, P.MODE_FAN_ONLY, 2, 7)
+
+
+def test_heartbeat_reflected_queries_and_resync() -> None:
+    good = status_frame(1, P.ST_ONE, [FakeUnit(1, 1, on=1)])
+    corrupt = bytearray(good)
+    corrupt[-1] ^= 0xFF
+    other_gw = status_frame(9, P.ST_ONE, [FakeUnit(1, 1)])
+
+    reader = P.FrameReader(1)
+    assert reader.feed(b"\x12\x34" + P.query_all(1) + P.query_bus(1)) == []
+    assert reader.dropped == 0
+    assert reader.heartbeats == 1
+
+    out = reader.feed(b"\xaa\xbb" + bytes(corrupt) + other_gw + good)
+    assert len(out) == 1
+    assert out[0].statuses()[0].on is True
+    assert reader.dropped > 0
+    assert reader.pending == 0
+
+
+def test_stalled_partial_frame_resync() -> None:
+    reader = P.FrameReader(1)
+    stalled = bytes([1, P.FN_STATUS, P.ST_ALL, 200, 0, 0])
+    good = status_frame(1, P.ST_ONE, [FakeUnit(3, 4)])
+    assert reader.feed(stalled + good) == []
+
+    recovered: list[P.Frame] = []
+    for _ in range(len(stalled)):
+        recovered.extend(reader.resync())
+        if recovered:
+            break
+    assert [s.addr for s in recovered[0].statuses()] == [(3, 4)]
+
+
+def test_decode_datagram_uid_and_status() -> None:
+    uid_bytes = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
+    frames, uid, dropped = P.decode_datagram(uid_bytes)
+    assert frames == []
+    assert uid == "0102030405060708090A0B0C0D0E0F10"
+    assert dropped == 0
+
+    dgram = bus_frame(0, [FakeUnit(1, 1), FakeUnit(1, 2)])
+    frames, uid, dropped = P.decode_datagram(dgram)
+    assert len(frames) == 1
+    assert uid is None
+    assert dropped == 0
+    assert frames[0].gateway == 0
+
+
+@pytest.mark.parametrize(
+    ("unit_name", "expected_area"),
+    [
+        ("餐厅空调", "餐厅"),
+        ("主卧空调", "主卧"),
+        ("书房中央空调", "书房"),
+        ("客厅室内机", "客厅"),
+        ("次卧风管机", "次卧"),
+        ("Dining Room AC", "Dining Room"),
+        ("Master Bedroom Air Conditioner", "Master Bedroom"),
+        ("书房", "书房"),
+        ("空调 1-1", None),
+        ("空调1-2", None),
+        ("Indoor Unit 1-3", None),
+        ("1-4", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_infer_suggested_area(unit_name: str | None, expected_area: str | None) -> None:
+    assert infer_suggested_area(unit_name) == expected_area
+
+
+def test_parse_and_format_unit_names() -> None:
+    raw = """
+    # Room mapping comment
+    1-1 = 餐厅空调
+    1-2: 书房空调, 2.3=主卧空调；2_4：次卧空调
+    """
+    parsed = parse_unit_names(raw)
+    assert parsed == {
+        (1, 1): "餐厅空调",
+        (1, 2): "书房空调",
+        (2, 3): "主卧空调",
+        (2, 4): "次卧空调",
+    }
+    formatted = format_unit_names(parsed)
+    assert formatted == "1-1=餐厅空调\n1-2=书房空调\n2-3=主卧空调\n2-4=次卧空调"
+    assert parse_unit_names(formatted) == parsed
+    assert parse_unit_names({"1-5": "老人房空调"}) == {(1, 5): "老人房空调"}
+    assert parse_unit_names("") == {}
+
+    for invalid in ("bad_line", "1-999=客厅空调", "1-1="):
+        with pytest.raises(ValueError):
+            parse_unit_names(invalid)
+
+
+def test_validate_host() -> None:
+    assert validate_host(" 10.0.0.9 ") == "10.0.0.9"
+    assert validate_host("192.0.2.10") == "192.0.2.10"
+    assert validate_host("[fe80::1]") == "fe80::1"
+    assert validate_host("vrf-gw.local") == "vrf-gw.local"
+
+    for bad in ("", "   ", "http://10.0.0.9", "10.0.0.9:43708", "999.999.1.1", "bad host"):
+        with pytest.raises(InvalidHostError):
+            validate_host(bad)

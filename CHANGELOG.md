@@ -1,0 +1,12 @@
+# Changelog
+
+All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
+
+## [0.1.0] - 2026-12-04
+
+### Added
+- **Zero-dependency `<1 ms` Local Binary Engine**: Pure Python `asyncio` implementation supporting both **UDP `:43708`** (universal across Keil-EWEB / B17 local-only firmwares where TCP `:9999` is disabled) and **TCP `:9999`** persistent push sockets (`"requirements": []`).
+- **Smart Handshake & Auto-Discovery**: Automatic `gateway_addr` (`0` vs `1`) detection, `0xB0` 16-byte hardware UID identification on UDP, and live indoor unit discovery from `0x50`/`0x02` bus presence and `0x50`/`0x01`/`0x0F`/`0xFF` status frames.
+- **UI `ConfigFlow` & `OptionsFlow`**: Graphical setup with live gateway probing and automatic **UDP `:43708` <-> TCP `:9999` fallback** if the wrong transport mode is selected, plus optional `1-1=餐厅空调` multiline room mapping.
+- **Full `ClimateEntity` + `RestoreEntity`**: Supports `OFF`, `COOL`, `HEAT`, `DRY`, `FAN_ONLY`, `AUTO`, `16–32 °C` (`1 °C` step), live room temperature, 7 native fan speeds (`auto`, `breeze`, `low`, `medium_low`, `medium`, `medium_high`, `high`) with complete `zh-Hans` & `en` translations, optimistic UI feedback, 7-byte write echo verification, `100 ms` RS-485 bus write pacing, and automatic `suggested_area` inference (`餐厅空调` -> `餐厅`).
+- **Diagnostics & Sensors**: Per-unit fault code diagnostic sensor, gateway round-trip latency (`ms`) diagnostic sensor, and IP-redacted Home Assistant integration diagnostics.

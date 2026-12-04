@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400">
+  <defs>
+    <linearGradient id="zhbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0ea5e9"/>
+      <stop offset="1" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(40 40) scale(0.625)">
+    <rect x="16" y="16" width="480" height="480" rx="116" fill="url(#zhbg)"/>
+    <rect x="88" y="112" width="336" height="168" rx="34" fill="none" stroke="#ffffff" stroke-width="26"/>
+    <line x1="136" y1="224" x2="376" y2="224" stroke="#bae6fd" stroke-width="18" stroke-linecap="round"/>
+    <circle cx="368" cy="162" r="14" fill="#ffffff"/>
+    <path d="M148 320 C148 368, 112 384, 112 416" fill="none" stroke="#ffffff" stroke-width="24" stroke-linecap="round"/>
+    <path d="M256 320 C256 376, 256 392, 256 424" fill="none" stroke="#ffffff" stroke-width="24" stroke-linecap="round"/>
+    <path d="M364 320 C364 368, 400 384, 400 416" fill="none" stroke="#ffffff" stroke-width="24" stroke-linecap="round"/>
+  </g>
+  <text x="404" y="218" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="108" font-weight="700" fill="#0f172a" letter-spacing="-1">ZhongHong <tspan fill="#0284c7">Local</tspan></text>
+  <text x="408" y="294" font-family="PingFang SC, Hiragino Sans GB, Helvetica Neue, Arial, sans-serif" font-size="46" font-weight="500" fill="#475569">中弘中央空调本地直连 · VRF UDP/TCP</text>
+</svg>

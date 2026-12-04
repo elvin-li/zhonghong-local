@@ -1,0 +1,189 @@
+"""Loopback UDP (:43708) & TCP (:9999) client and hub integration tests."""
+from __future__ import annotations
+
+import asyncio
+import time
+
+import pytest
+
+from custom_components.zhonghong_local import protocol as P
+from custom_components.zhonghong_local.client import GatewayConfig, ZhongHongUdpClient
+from custom_components.zhonghong_local.const import (
+    CONF_GATEWAY_ADDR,
+    CONF_HOST,
+    CONF_PORT,
+    CONF_TRANSPORT,
+    CONF_UNIT_NAMES,
+    DOMAIN,
+    TRANSPORT_TCP,
+    TRANSPORT_UDP,
+)
+from custom_components.zhonghong_local.hub import ZhongHongHub
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import HomeAssistantError
+from tests.fake_gateway import FakeTcpGateway, FakeUdpGateway, FakeUnit, status_frame
+
+
+async def wait_until(predicate, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("Condition not satisfied before timeout")
+        await asyncio.sleep(0.01)
+
+
+async def test_udp_auto_gateway_addr_pacing_and_clean_shutdown(hass) -> None:
+    before_tasks = {t for t in asyncio.all_tasks() if not t.done()}
+    fake = await FakeUdpGateway(
+        [
+            FakeUnit(1, 1, on=0, target=25, mode=P.MODE_DRY, fan=0x04, room=27),
+            FakeUnit(1, 6, on=0, target=26, mode=P.MODE_COOL, fan=0x04, room=26),
+        ],
+        gw=0,
+        strict_gw=True,
+    ).start()
+
+    # Configure gateway_addr=1 against a strict gw=0 B17 fake to prove auto-adaptation
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong VRF",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_UDP,
+            CONF_PORT: fake.port,
+            CONF_GATEWAY_ADDR: 1,
+            CONF_UNIT_NAMES: "1-1=餐厅空调",
+        },
+    )
+    hub = ZhongHongHub(hass, entry, offline_grace=0.15)
+    hub.cfg.poll_interval = 0.12
+    hub.cfg.probe_timeout = 0.15
+    hub.cfg.connect_timeout = 0.8
+    hub.cfg.backoff_min = 0.05
+    hub.cfg.backoff_max = 0.2
+
+    await hub.async_start(initial_wait=1.0)
+    try:
+        await wait_until(lambda: hub.connected and len(hub.units) == 2)
+        assert hub.client.active_gateway == 0
+        assert hub.client.gateway_uid == "A1B2C3D4E5F60718293A4B5C6D7E8F90"
+        assert hub.rtt_ms is not None and hub.rtt_ewma_ms is not None
+
+        # Bus offline mark (0x02) updates unit availability
+        fake.units[(1, 6)].online = P.ONLINE_OFF
+        fake.push_bus()
+        await wait_until(lambda: hub.units[(1, 6)].online is False)
+
+        # Multi-property write enforces 100 ms pacing and updates gateway
+        await hub.async_write_unit(
+            1, 1, on=True, mode=P.MODE_COOL, target_temp=23, fan=0x06
+        )
+        cmd_times = [
+            ts
+            for req, ts in zip(fake.received, fake.received_at)
+            if len(req) == 7 and req[1] in P.CONTROL_FUNCTIONS
+        ]
+        assert len(cmd_times) == 4
+        assert all(b - a >= 0.08 for a, b in zip(cmd_times, cmd_times[1:]))
+        assert (
+            fake.units[(1, 1)].on,
+            fake.units[(1, 1)].mode,
+            fake.units[(1, 1)].target,
+            fake.units[(1, 1)].fan,
+        ) == (1, P.MODE_COOL, 23, 0x06)
+
+        await wait_until(lambda: not hub.units[(1, 1)].pending)
+    finally:
+        await hub.async_stop()
+        await fake.stop()
+
+    remaining = {t for t in asyncio.all_tasks() if not t.done()} - before_tasks
+    assert remaining == set()
+
+
+async def test_udp_silence_reconnects_and_recovers() -> None:
+    fake = await FakeUdpGateway(
+        [FakeUnit(1, 1, on=1, target=24, mode=P.MODE_COOL, fan=0x00)]
+    ).start()
+    frames: list[P.Frame] = []
+    states: list[bool] = []
+    cfg = GatewayConfig(
+        host="127.0.0.1",
+        transport=TRANSPORT_UDP,
+        port=fake.port,
+        gateway_addr=0,
+        poll_interval=0.06,
+        probe_timeout=0.06,
+        max_probe_failures=2,
+        connect_timeout=0.4,
+        backoff_min=0.04,
+        backoff_max=0.15,
+    )
+    client = ZhongHongUdpClient(
+        cfg, on_frame=frames.append, on_state=lambda c, _e: states.append(c)
+    )
+    await client.start()
+    try:
+        await wait_until(lambda: client.connected and len(frames) >= 1)
+        fake.answer_queries = False
+        await wait_until(lambda: not client.connected, timeout=2.0)
+        fake.answer_queries = True
+        await wait_until(lambda: client.connected and client.sessions >= 2, timeout=2.0)
+        assert True in states and False in states
+    finally:
+        await client.stop()
+        await fake.stop()
+
+
+async def test_tcp_push_live_discovery_write_revert_and_grace(hass) -> None:
+    fake = await FakeTcpGateway(
+        [FakeUnit(1, 1, on=1, target=22, mode=P.MODE_HEAT, fan=0x02, room=20)],
+        gw=1,
+        strict_gw=True,
+    ).start()
+
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong TCP",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_TCP,
+            CONF_PORT: fake.port,
+            CONF_GATEWAY_ADDR: 0,  # auto-detects gw=1 on TCP
+        },
+    )
+    discovered: list[tuple[int, int]] = []
+    hub = ZhongHongHub(hass, entry, confirm_window=0.25, offline_grace=5.0)
+    hub.cfg.ack_timeout = 0.25
+    hub.cfg.backoff_min = 0.05
+    hub.cfg.backoff_max = 0.15
+    hub.async_add_unit_listener(discovered.append)
+
+    await hub.async_start(initial_wait=1.0)
+    try:
+        await wait_until(lambda: hub.connected and (1, 1) in hub.units)
+        assert hub.client.active_gateway == 1
+        assert fake.max_live == 1
+
+        # Unsolicited push discovers brand-new indoor unit 2-5
+        await fake.push(status_frame(1, P.ST_ONE, [FakeUnit(2, 5, on=1, room=23)]))
+        await wait_until(lambda: (2, 5) in discovered)
+        assert hub.units[(2, 5)].room_temp == 23.0
+
+        # Brief TCP drop within offline_grace does NOT mark unit offline
+        await fake.drop()
+        await wait_until(
+            lambda: hub.client.sessions >= 2 and hub.connected, timeout=2.0
+        )
+        assert hub.units[(1, 1)].online is True
+
+        # Failed echo reverts optimistic pending write and raises HomeAssistantError
+        fake.echo = False
+        fake.push_on_write = False
+        with pytest.raises(HomeAssistantError):
+            await hub.async_write_unit(1, 1, fan=0x01)
+        assert hub.units[(1, 1)].effective_fan == 0x02
+        assert not hub.units[(1, 1)].pending
+    finally:
+        await hub.async_stop()
+        await fake.stop()

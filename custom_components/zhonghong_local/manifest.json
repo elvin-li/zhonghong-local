@@ -1,0 +1,14 @@
+{
+  "domain": "zhonghong_local",
+  "name": "ZhongHong Local VRF",
+  "codeowners": [
+    "@elvin-li"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/elvin-li/zhonghong-local",
+  "integration_type": "hub",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/elvin-li/zhonghong-local/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

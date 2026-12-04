@@ -1,0 +1,74 @@
+"""Tests for IP-redacted Home Assistant integration diagnostics."""
+from __future__ import annotations
+
+import json
+
+from custom_components.zhonghong_local import protocol as P
+from custom_components.zhonghong_local.const import (
+    CONF_GATEWAY_ADDR,
+    CONF_HOST,
+    CONF_PORT,
+    CONF_TRANSPORT,
+    CONF_UNIT_NAMES,
+    DOMAIN,
+    TRANSPORT_UDP,
+)
+from custom_components.zhonghong_local.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
+from homeassistant.config_entries import ConfigEntry
+from tests.fake_gateway import FakeUdpGateway, FakeUnit
+
+
+async def test_diagnostics_redacts_host_and_reports_protocol_stats(hass) -> None:
+    fake = await FakeUdpGateway(
+        [FakeUnit(1, 1, on=1, target=25, mode=P.MODE_COOL, fan=0x06, room=27, error=0)],
+        gw=0,
+    ).start()
+
+    try:
+        entry = hass.config_entries.add_entry(
+            ConfigEntry(
+                domain=DOMAIN,
+                title="ZhongHong VRF (127.0.0.1)",
+                data={
+                    CONF_HOST: "127.0.0.1",
+                    CONF_TRANSPORT: TRANSPORT_UDP,
+                    CONF_PORT: fake.port,
+                    CONF_GATEWAY_ADDR: 0,
+                    CONF_UNIT_NAMES: "1-1=餐厅空调",
+                },
+            )
+        )
+        assert await hass.config_entries.async_setup(entry.entry_id)
+
+        diag = await async_get_config_entry_diagnostics(hass, entry)
+        serialized = json.dumps(diag, ensure_ascii=False)
+
+        assert "127.0.0.1" not in serialized
+        assert "A1B2C3D4E5F60718293A4B5C6D7E8F90" not in serialized
+        assert diag["entry"]["data"][CONF_HOST] == "**REDACTED**"
+        assert diag["gateway"]["host"] == "**REDACTED**"
+        assert diag["protocol_stats"]["gateway_uid"] == "**REDACTED**"
+        assert diag["protocol_stats"]["frames"] >= 1
+        assert diag["gateway"]["connected"] is True
+        assert diag["gateway"]["rtt_ms"] is not None
+        assert diag["units_count"] == 1
+        assert diag["units"][0] == {
+            "address": "1-1",
+            "name": "餐厅空调",
+            "suggested_area": "餐厅",
+            "online": True,
+            "has_status": True,
+            "on": True,
+            "hvac_mode": "cool",
+            "fan_mode": "breeze",
+            "target_temp": 25,
+            "room_temp": 27.0,
+            "fault_code": 0,
+            "pending_writes": 0,
+        }
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    finally:
+        await fake.stop()
