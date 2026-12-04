@@ -187,3 +187,95 @@ async def test_tcp_push_live_discovery_write_revert_and_grace(hass) -> None:
     finally:
         await hub.async_stop()
         await fake.stop()
+
+
+@pytest.mark.parametrize("configured_gw", [0, 1])
+async def test_tcp_auto_gateway_fallback_to_gw0_and_probe(
+    hass, configured_gw: int
+) -> None:
+    from custom_components.zhonghong_local.client import async_probe_gateway
+
+    fake = await FakeTcpGateway(
+        [FakeUnit(1, 1, on=0, target=25, mode=P.MODE_COOL, fan=0x04, room=24)],
+        gw=0,
+        strict_gw=True,
+    ).start()
+
+    probe_res = await async_probe_gateway(
+        "127.0.0.1",
+        transport=TRANSPORT_TCP,
+        port=fake.port,
+        gateway_addr=configured_gw,
+        timeout=1.2,
+    )
+    assert probe_res.gateway_addr == 0
+    assert probe_res.discovered_units == 1
+
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong TCP gw=0",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_TCP,
+            CONF_PORT: fake.port,
+            CONF_GATEWAY_ADDR: configured_gw,
+        },
+    )
+    hub = ZhongHongHub(hass, entry)
+    hub.cfg.connect_timeout = 0.8
+    hub.cfg.ack_timeout = 0.4
+    await hub.async_start(initial_wait=1.0)
+    try:
+        await wait_until(lambda: hub.connected and (1, 1) in hub.units)
+        assert hub.client.active_gateway == 0
+        await hub.async_write_unit(1, 1, on=True, target_temp=22)
+        assert fake.units[(1, 1)].on == 1
+        assert fake.units[(1, 1)].target == 22
+    finally:
+        await hub.async_stop()
+        await fake.stop()
+
+
+async def test_signed_int8_room_temp_and_fault_sentinels(hass) -> None:
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong Temp",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_UDP,
+            CONF_PORT: 43708,
+            CONF_GATEWAY_ADDR: 0,
+        },
+    )
+    hub = ZhongHongHub(hass, entry)
+
+    def _push_room(raw_room: int) -> None:
+        raw = status_frame(
+            0,
+            P.ST_ONE,
+            [FakeUnit(1, 1, on=1, target=24, mode=P.MODE_HEAT, fan=0x02, room=raw_room)],
+        )
+        frame = P.FrameReader(None).feed(raw)[0]
+        hub._on_frame(frame)
+
+    # Initial fault sentinels (< -40 or > 100) must be skipped, leaving room_temp=None
+    for sentinel in (0xD7, 0x80, 0x65, 0x7F):
+        _push_room(sentinel)
+        assert hub.units[(1, 1)].room_temp is None
+
+    # Valid negative and boundary temperatures decode as signed int8
+    for raw_room, expected in (
+        (0xFB, -5.0),
+        (0xEC, -20.0),
+        (0xD8, -40.0),
+        (0x00, 0.0),
+        (0x18, 24.0),
+        (0x64, 100.0),
+    ):
+        _push_room(raw_room)
+        assert hub.units[(1, 1)].room_temp == expected
+
+    # Subsequent fault sentinels must not overwrite the last valid room_temp
+    for sentinel in (0xD7, 0x80, 0x65, 0x7F):
+        _push_room(sentinel)
+        assert hub.units[(1, 1)].room_temp == 100.0

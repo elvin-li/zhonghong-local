@@ -513,7 +513,7 @@ class ZhongHongTcpClient:
         self.probes = 0
         self.probe_failures = 0
         self.last_probe_rtt_ms: float | None = None
-        self.decoder = P.FrameReader(cfg.gateway_addr if cfg.gateway_addr > 0 else None)
+        self.decoder = P.FrameReader(None)
 
     @property
     def running(self) -> bool:
@@ -576,9 +576,10 @@ class ZhongHongTcpClient:
         self._reader, self._writer = reader, writer
         configure_tcp_socket(writer)
 
-        auto_gw = cfg.gateway_addr == 0
-        self.decoder = P.FrameReader(None if auto_gw else cfg.gateway_addr)
-        self.active_gateway = P.DEFAULT_TCP_GATEWAY_ADDR if auto_gw else cfg.gateway_addr
+        self.decoder = P.FrameReader(None)
+        self.active_gateway = (
+            P.DEFAULT_TCP_GATEWAY_ADDR if cfg.gateway_addr == 0 else cfg.gateway_addr
+        )
         self._got_frame.clear()
         self._rx.clear()
         self._last_cmd_ts = None
@@ -595,14 +596,14 @@ class ZhongHongTcpClient:
         try:
             await self._write(P.query_bus(self.active_gateway))
             await self._write(P.query_all(self.active_gateway))
-            if auto_gw:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        self._got_frame.wait(), min(0.35, cfg.connect_timeout * 0.4)
-                    )
-                if not self._got_frame.is_set() and not reader_task.done():
-                    await self._write(P.query_bus(0))
-                    await self._write(P.query_all(0))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._got_frame.wait(), min(0.4, cfg.connect_timeout * 0.5)
+                )
+            if not self._got_frame.is_set() and not reader_task.done():
+                alt = 0 if self.active_gateway != 0 else 1
+                await self._write(P.query_bus(alt))
+                await self._write(P.query_all(alt))
 
             probe_task = asyncio.ensure_future(self._probe_loop())
             done, _ = await asyncio.wait(
@@ -758,9 +759,7 @@ async def _probe_udp_once(
 
     class _ProbeProto(asyncio.DatagramProtocol):
         def datagram_received(self, data: bytes, addr: Any) -> None:
-            frames, uid, _ = P.decode_datagram(
-                data, gateway_addr if gateway_addr > 0 else None
-            )
+            frames, uid, _ = P.decode_datagram(data, None)
             if uid is not None:
                 uid_holder.append(uid)
             if frames:
@@ -790,13 +789,12 @@ async def _probe_udp_once(
         if errors and not frames_seen and not uid_holder:
             raise errors[0]
         if not frames_seen:
-            alt_gw = 1 if first_gw == 0 else 0
-            if gateway_addr == 0 or alt_gw == 0:
-                tr.sendto(P.query_bus(alt_gw))
-                tr.sendto(P.query_all(alt_gw))
-                rem = max(0.1, timeout - (time.monotonic() - t0))
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(got.wait(), rem)
+            alt_gw = 0 if first_gw != 0 else 1
+            tr.sendto(P.query_bus(alt_gw))
+            tr.sendto(P.query_all(alt_gw))
+            rem = max(0.1, timeout - (time.monotonic() - t0))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(got.wait(), rem)
         if not frames_seen and not uid_holder:
             raise CannotConnectError(f"No UDP reply from {host}:{port}")
         rtt_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
@@ -821,7 +819,7 @@ async def _probe_tcp_once(
     reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
     try:
         configure_tcp_socket(writer)
-        decoder = P.FrameReader(gateway_addr if gateway_addr > 0 else None)
+        decoder = P.FrameReader(None)
         first_gw = P.DEFAULT_TCP_GATEWAY_ADDR if gateway_addr == 0 else gateway_addr
         writer.write(P.query_bus(first_gw) + P.query_all(first_gw))
         await asyncio.wait_for(writer.drain(), timeout)
@@ -834,9 +832,10 @@ async def _probe_tcp_once(
             try:
                 chunk = await asyncio.wait_for(reader.read(READ_CHUNK), wait_s)
             except TimeoutError:
-                if gateway_addr == 0 and not tried_alt:
+                if not tried_alt:
                     tried_alt = True
-                    writer.write(P.query_bus(0) + P.query_all(0))
+                    alt_gw = 0 if first_gw != 0 else 1
+                    writer.write(P.query_bus(alt_gw) + P.query_all(alt_gw))
                     await asyncio.wait_for(writer.drain(), max(0.1, deadline - time.monotonic()))
                     continue
                 break

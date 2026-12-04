@@ -2,6 +2,12 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.1] - 2026-12-04
+
+### Fixed
+- **TCP Gateway Auto-Fallback (`0` vs `1`)**: `ZhongHongTcpClient` and TCP ConfigFlow probing now use `FrameReader(None)` and automatically fall back between gateway address `0` and `1` on handshake timeout, matching `ZhongHongUdpClient` so `gw=0` B17/Keil TCP gateways work out of the box even when `gateway_addr=1` is configured.
+- **Signed `int8` Room Temperature & Sentinel Filtering**: Decode room temperature bytes as signed `int8` (`room - 256` when `>= 0x80`) so sub-zero readings render accurately instead of `251..255 °C`, and ignore out-of-range sensor fault sentinels (`< -40 °C` or `> 100 °C`).
+
 ## [0.1.0] - 2026-12-04
 
 ### Added

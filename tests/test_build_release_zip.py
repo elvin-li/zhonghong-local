@@ -50,4 +50,6 @@ def test_changelog_section_extracts_current_release() -> None:
     ver = manifest_version()
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     notes = extract_section(ver, changelog)
-    assert "43708" in notes and "ClimateEntity" in notes
+    assert notes.strip()
+    notes_010 = extract_section("0.1.0", changelog)
+    assert "43708" in notes_010 and "ClimateEntity" in notes_010

@@ -340,7 +340,9 @@ class ZhongHongHub:
             unit.mode = st.mode
         if st.fan in P.FANS:
             unit.fan = st.fan
-        unit.room_temp = float(st.room)
+        room_val = st.room - 256 if st.room >= 0x80 else st.room
+        if -40 <= room_val <= 100:
+            unit.room_temp = float(room_val)
         unit.error_code = st.error
         unit.swing = st.swing
 
