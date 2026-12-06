@@ -68,25 +68,29 @@ class UnitState:
     def address_str(self) -> str:
         return f"{self.outdoor}-{self.indoor}"
 
+    def _pending_raw(self, fn: int) -> int | None:
+        pend = self.pending.get(fn)
+        return None if pend is None else pend[0]
+
     @property
     def effective_on(self) -> bool | None:
-        pend = self.pending.get(P.FN_POWER)
-        return bool(pend[0] & 1) if pend is not None else self.on
+        raw = self._pending_raw(P.FN_POWER)
+        return bool(raw & 1) if raw is not None else self.on
 
     @property
     def effective_target_temp(self) -> int | None:
-        pend = self.pending.get(P.FN_TARGET)
-        return pend[0] if pend is not None else self.target_temp
+        raw = self._pending_raw(P.FN_TARGET)
+        return raw if raw is not None else self.target_temp
 
     @property
     def effective_mode(self) -> int | None:
-        pend = self.pending.get(P.FN_MODE)
-        return pend[0] if pend is not None else self.mode
+        raw = self._pending_raw(P.FN_MODE)
+        return raw if raw is not None else self.mode
 
     @property
     def effective_fan(self) -> int | None:
-        pend = self.pending.get(P.FN_FAN)
-        return pend[0] if pend is not None else self.fan
+        raw = self._pending_raw(P.FN_FAN)
+        return raw if raw is not None else self.fan
 
 
 class ZhongHongHub:
@@ -160,7 +164,7 @@ class ZhongHongHub:
                 clock=clock,
             )
 
-        # Pre-declare configured units so RestoreEntity works immediately on HA boot
+        # Pre-register configured units so RestoreEntity restores state on startup
         for addr in sorted(self.unit_names):
             self.units[addr] = UnitState(outdoor=addr[0], indoor=addr[1])
 
@@ -287,8 +291,10 @@ class ZhongHongHub:
 
     def _on_frame(self, frame: P.Frame) -> None:
         new_addrs: list[tuple[int, int]] = []
+        presence = frame.presence()
+        statuses = frame.statuses()
 
-        for pres in frame.presence():
+        for pres in presence:
             unit = self.units.get(pres.addr)
             if unit is None and pres.online == P.ONLINE_OK:
                 unit, created = self._ensure_unit(*pres.addr)
@@ -300,7 +306,7 @@ class ZhongHongHub:
                     unit.online = online
                     self._notify_state(pres.addr)
 
-        for st in frame.statuses():
+        for st in statuses:
             unit, created = self._ensure_unit(*st.addr)
             if created:
                 new_addrs.append(st.addr)
@@ -312,13 +318,13 @@ class ZhongHongHub:
             self._notify_new_unit(addr)
             self._notify_state(addr)
 
-        if frame.statuses() or frame.presence():
+        if statuses or presence:
             self.initial_sync.set()
         self._notify_state(None)
 
-    def _apply_unit_status(self, unit: UnitState, st: P.UnitStatus) -> bool:
-        now = self._clock()
-        before = (
+    @staticmethod
+    def _unit_snapshot(unit: UnitState) -> tuple[Any, ...]:
+        return (
             unit.online,
             unit.has_status,
             unit.effective_on,
@@ -328,6 +334,10 @@ class ZhongHongHub:
             unit.room_temp,
             unit.error_code,
         )
+
+    def _apply_unit_status(self, unit: UnitState, st: P.UnitStatus) -> bool:
+        now = self._clock()
+        before = self._unit_snapshot(unit)
 
         unit.online = True
         unit.has_status = True
@@ -361,17 +371,7 @@ class ZhongHongHub:
             unit.expire_timer.cancel()
             unit.expire_timer = None
 
-        after = (
-            unit.online,
-            unit.has_status,
-            unit.effective_on,
-            unit.effective_target_temp,
-            unit.effective_mode,
-            unit.effective_fan,
-            unit.room_temp,
-            unit.error_code,
-        )
-        return before != after
+        return before != self._unit_snapshot(unit)
 
     def _arm_pending_timer(self, unit: UnitState) -> None:
         if unit.expire_timer is not None or not unit.pending:

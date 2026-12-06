@@ -2,6 +2,15 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.2] - 2026-12-06
+
+### Changed
+- Internal refactor with no change to features or behavior: UDP and TCP sessions share one session base, climate and fault-sensor entities share one unit-entity base, config and options flows share one validation/probe path, and fan-mode tables come from a single protocol definition.
+- Frame handling parses presence and status records once per frame.
+- Release zip omits files Home Assistant does not load at runtime (`strings.json`, brand SVG sources).
+- Losslessly optimized brand PNG assets (`optimize=True`, pixel-identical).
+- Docstrings and comments rewritten to describe the current implementation.
+
 ## [0.1.1] - 2026-12-04
 
 ### Fixed

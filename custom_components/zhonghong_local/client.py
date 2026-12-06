@@ -80,7 +80,7 @@ class Backoff:
         self.rng = rng
         self.attempt = 0
 
-    def next_delay(self) -> float:
+    def _next_delay(self) -> float:
         base = min(self.max_s, self.min_s * (self.factor ** min(max(self.attempt, 0), 30)))
         self.attempt += 1
         if self.spread > 0:
@@ -91,11 +91,12 @@ class Backoff:
         self.attempt = 0
 
     def after_session(self, lasted_s: float) -> float:
+        """Reset after a healthy session, otherwise return exponential jittered backoff."""
         stable_s = min(15.0, max(0.2, self.max_s))
         if lasted_s >= stable_s:
             self.reset()
             return self.min_s
-        return self.next_delay()
+        return self._next_delay()
 
 
 def configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
@@ -197,35 +198,31 @@ class _UdpProtocol(asyncio.DatagramProtocol):
             self._owner._on_udp_error(exc)
 
 
-class ZhongHongUdpClient:
-    """Async connected-UDP gateway session (default port 43708).
+class _GatewaySession:
+    """Shared lifecycle, paced command queue, ack tracking, and probe loop."""
 
-    Works on all Keil-EWEB / B17 local firmwares (even where TCP 9999 is closed),
-    auto-detects the gateway address byte (``0`` vs ``1``), learns the 16-byte hardware UID,
-    syncs all indoor units every ``poll_interval`` seconds (<1 ms LAN RTT), accepts
-    unsolicited UDP frames immediately, and paces writes by ``min_command_gap`` (100 ms).
-    """
+    _task_prefix: str = "zhonghong_local"
+    _close_msg: str = "ZhongHong session closed"
+    _not_connected_msg: str = "ZhongHong gateway not connected"
+    _echo_timeout_msg: str = "ZhongHong gateway did not echo command"
 
     def __init__(
         self,
         cfg: GatewayConfig,
         *,
+        initial_gateway: int,
         on_frame: Callable[[P.Frame], None],
         on_state: Callable[[bool, str], None] | None = None,
         on_rtt: Callable[[float], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
-        create_endpoint: Callable[..., Any] | None = None,
     ) -> None:
         self.cfg = cfg
         self._on_frame = on_frame
         self._on_state = on_state or (lambda _c, _e: None)
         self._on_rtt = on_rtt or (lambda _ms: None)
         self._clock = clock
-        self._create_endpoint = create_endpoint
         self._backoff = Backoff(cfg.backoff_min, cfg.backoff_max)
-        self._transport: asyncio.DatagramTransport | None = None
         self._task: asyncio.Task[None] | None = None
-        self._fatal: asyncio.Future[None] | None = None
         self._stopped = True
         self._send_lock = asyncio.Lock()
         self._last_cmd_ts: float | None = None
@@ -235,14 +232,13 @@ class ZhongHongUdpClient:
         self._rx = asyncio.Event()
 
         self.connected = False
-        self.active_gateway = cfg.gateway_addr
+        self.active_gateway = initial_gateway
         self.gateway_uid: str | None = None
         self.last_rx: float | None = None
         self.sessions = 0
         self.frames = 0
         self.probes = 0
         self.probe_failures = 0
-        self.dropped_bytes = 0
         self.last_probe_rtt_ms: float | None = None
 
     @property
@@ -254,7 +250,7 @@ class ZhongHongUdpClient:
             return
         self._stopped = False
         self._task = asyncio.get_running_loop().create_task(
-            self._run(), name=f"zhonghong_local_udp:{self.cfg.gateway_key}"
+            self._run(), name=f"{self._task_prefix}:{self.cfg.gateway_key}"
         )
 
     async def stop(self) -> None:
@@ -279,28 +275,189 @@ class ZhongHongUdpClient:
             await self._close_with(err)
             if self._stopped:
                 break
-            delay = self._backoff.after_session(self._clock() - t0)
-            await asyncio.sleep(delay)
+            await asyncio.sleep(self._backoff.after_session(self._clock() - t0))
+
+    async def _session(self) -> None:
+        raise NotImplementedError
 
     async def _close_with(self, err: str) -> None:
+        raise NotImplementedError
+
+    def _is_link_ready(self) -> bool:
+        raise NotImplementedError
+
+    async def _raw_transmit(self, data: bytes) -> None:
+        raise NotImplementedError
+
+    async def _transmit_frame(self, data: bytes, *, pace: bool = False) -> float:
+        raise NotImplementedError
+
+    def _close_acks_and_notify(self, err: str) -> None:
         was_connected = self.connected
         self.connected = False
         if was_connected:
             self._on_state(False, err or "closed")
         elif err:
             self._on_state(False, err)
+        for fut in self._acks.values():
+            if not fut.done():
+                fut.set_exception(ConnectionError(err or self._close_msg))
+        self._acks.clear()
+
+    async def _paced_transmit(self, data: bytes, *, pace: bool = False) -> float:
+        if not self._is_link_ready():
+            raise ConnectionError(self._not_connected_msg)
+        async with self._send_lock:
+            if pace and self._last_cmd_ts is not None and self.cfg.min_command_gap > 0:
+                gap = self.cfg.min_command_gap - (self._clock() - self._last_cmd_ts)
+                if gap > 0:
+                    await asyncio.sleep(gap)
+            t0 = self._clock()
+            await self._raw_transmit(data)
+            if pace:
+                self._last_cmd_ts = self._clock()
+            return t0
+
+    def _emit_frames(
+        self, frames: list[P.Frame], *, update_active_per_frame: bool = False
+    ) -> None:
+        for frame in frames:
+            self.frames += 1
+            if update_active_per_frame:
+                self.active_gateway = frame.gateway
+                self._got_frame.set()
+            if frame.function in P.CONTROL_FUNCTIONS:
+                fut = self._acks.pop(frame.raw, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(None)
+            with contextlib.suppress(Exception):
+                self._on_frame(frame)
+
+    async def _run_probe_loop(
+        self,
+        interval: float,
+        fail_label: str,
+        wait_op: Callable[[Awaitable[Any], float | None], Awaitable[Any]],
+    ) -> None:
+        cfg = self.cfg
+        while True:
+            idle = self._clock() - (self.last_rx or 0.0)
+            if idle < interval:
+                await wait_op(asyncio.sleep(interval - idle), None)
+                continue
+            sent = self._clock()
+            self.probes += 1
+            self._rx.clear()
+            await self._transmit_frame(P.query_all(self.active_gateway))
+            try:
+                await wait_op(self._rx.wait(), cfg.probe_timeout)
+            except TimeoutError:
+                self.probe_failures += 1
+                if self.probe_failures >= cfg.max_probe_failures:
+                    raise TimeoutError(
+                        f"No answer to {self.probe_failures} {fail_label}"
+                    ) from None
+                continue
+            self.probe_failures = 0
+            self.last_probe_rtt_ms = max(0.0, (self._clock() - sent) * 1000.0)
+            self._on_rtt(self.last_probe_rtt_ms)
+
+    async def send_command(
+        self, function: int, value: int, outdoor: int, indoor: int
+    ) -> float:
+        """Send one control frame (paced by min_command_gap) and await its 7-byte echo."""
+        if not self.connected or not self._is_link_ready():
+            raise ConnectionError(self._not_connected_msg)
+        frame = P.command(self.active_gateway, function, value, outdoor, indoor)
+        loop = asyncio.get_running_loop()
+        fut = self._acks.get(frame)
+        if fut is None or fut.done():
+            fut = loop.create_future()
+            self._acks[frame] = fut
+        t0 = await self._transmit_frame(frame, pace=True)
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), self.cfg.ack_timeout)
+        except TimeoutError:
+            if self._acks.get(frame) is fut:
+                del self._acks[frame]
+            with contextlib.suppress(asyncio.InvalidStateError):
+                fut.cancel()
+            raise TimeoutError(self._echo_timeout_msg) from None
+        return max(0.0, (self._clock() - t0) * 1000.0)
+
+    async def query_unit(self, outdoor: int, indoor: int) -> None:
+        await self._transmit_frame(P.query_one(self.active_gateway, outdoor, indoor))
+
+    def _base_stats(self) -> dict[str, Any]:
+        return {
+            "sessions": self.sessions,
+            "frames": self.frames,
+            "probes": self.probes,
+            "probe_failures": self.probe_failures,
+            "active_gateway": self.active_gateway,
+            "connected": self.connected,
+        }
+
+
+class ZhongHongUdpClient(_GatewaySession):
+    """Async connected-UDP gateway session (default port 43708).
+
+    Works on local-only firmwares where TCP 9999 is closed, auto-detects the gateway
+    address byte (``0`` vs ``1``), learns the 16-byte hardware UID, syncs all indoor units
+    every ``poll_interval`` seconds, and accepts unsolicited datagrams at any time.
+    """
+
+    _task_prefix = "zhonghong_local_udp"
+    _close_msg = "ZhongHong UDP session closed"
+    _not_connected_msg = "ZhongHong UDP gateway not connected"
+    _echo_timeout_msg = "ZhongHong gateway did not echo UDP command"
+
+    def __init__(
+        self,
+        cfg: GatewayConfig,
+        *,
+        on_frame: Callable[[P.Frame], None],
+        on_state: Callable[[bool, str], None] | None = None,
+        on_rtt: Callable[[float], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        create_endpoint: Callable[..., Any] | None = None,
+    ) -> None:
+        super().__init__(
+            cfg,
+            initial_gateway=cfg.gateway_addr,
+            on_frame=on_frame,
+            on_state=on_state,
+            on_rtt=on_rtt,
+            clock=clock,
+        )
+        self._create_endpoint = create_endpoint
+        self._transport: asyncio.DatagramTransport | None = None
+        self._fatal: asyncio.Future[None] | None = None
+        self.dropped_bytes = 0
+
+    async def _close_with(self, err: str) -> None:
+        self._close_acks_and_notify(err)
         tr, self._transport = self._transport, None
         if self._fatal is not None:
             if self._fatal.done() and not self._fatal.cancelled():
                 with contextlib.suppress(BaseException):
                     _ = self._fatal.exception()
             self._fatal = None
-        for fut in self._acks.values():
-            if not fut.done():
-                fut.set_exception(ConnectionError(err or "ZhongHong UDP session closed"))
-        self._acks.clear()
         if tr is not None:
             tr.close()
+
+    def _is_link_ready(self) -> bool:
+        return self._transport is not None and not self._transport.is_closing()
+
+    async def _raw_transmit(self, data: bytes) -> None:
+        assert self._transport is not None
+        self._transport.sendto(data)
+
+    async def _transmit_frame(self, data: bytes, *, pace: bool = False) -> float:
+        return await self._send(data, pace=pace)
+
+    async def _send(self, data: bytes, *, pace: bool = False) -> float:
+        return await self._paced_transmit(data, pace=pace)
 
     async def _await_with_fatal(self, coro: Any, timeout: float | None = None) -> None:
         fatal = self._fatal
@@ -360,28 +517,9 @@ class ZhongHongUdpClient:
         await self._poll_loop()
 
     async def _poll_loop(self) -> None:
-        cfg = self.cfg
-        while True:
-            idle = self._clock() - (self.last_rx or 0.0)
-            if idle < cfg.poll_interval:
-                await self._await_with_fatal(asyncio.sleep(cfg.poll_interval - idle))
-                continue
-            sent = self._clock()
-            self.probes += 1
-            self._rx.clear()
-            await self._send(P.query_all(self.active_gateway))
-            try:
-                await self._await_with_fatal(self._rx.wait(), cfg.probe_timeout)
-            except TimeoutError:
-                self.probe_failures += 1
-                if self.probe_failures >= cfg.max_probe_failures:
-                    raise TimeoutError(
-                        f"No answer to {self.probe_failures} UDP polls"
-                    ) from None
-                continue
-            self.probe_failures = 0
-            self.last_probe_rtt_ms = max(0.0, (self._clock() - sent) * 1000.0)
-            self._on_rtt(self.last_probe_rtt_ms)
+        await self._run_probe_loop(
+            self.cfg.poll_interval, "UDP polls", self._await_with_fatal
+        )
 
     def _on_datagram(self, data: bytes) -> None:
         frames, uid, dropped = P.decode_datagram(data, None)
@@ -403,77 +541,27 @@ class ZhongHongUdpClient:
                 self._on_rtt(self.last_probe_rtt_ms)
         self._got_frame.set()
         self._rx.set()
-        for frame in frames:
-            self.frames += 1
-            if frame.function in P.CONTROL_FUNCTIONS:
-                fut = self._acks.pop(frame.raw, None)
-                if fut is not None and not fut.done():
-                    fut.set_result(None)
-            with contextlib.suppress(Exception):
-                self._on_frame(frame)
+        self._emit_frames(frames)
 
     def _on_udp_error(self, exc: Exception) -> None:
         if self._fatal is not None and not self._fatal.done():
             self._fatal.set_exception(exc)
 
-    async def _send(self, data: bytes, *, pace: bool = False) -> float:
-        tr = self._transport
-        if tr is None or tr.is_closing():
-            raise ConnectionError("ZhongHong UDP gateway not connected")
-        async with self._send_lock:
-            if pace and self._last_cmd_ts is not None and self.cfg.min_command_gap > 0:
-                gap = self.cfg.min_command_gap - (self._clock() - self._last_cmd_ts)
-                if gap > 0:
-                    await asyncio.sleep(gap)
-            t0 = self._clock()
-            tr.sendto(data)
-            if pace:
-                self._last_cmd_ts = self._clock()
-            return t0
-
-    async def send_command(
-        self, function: int, value: int, outdoor: int, indoor: int
-    ) -> float:
-        """Send one control datagram (paced by 100 ms) and await the 7-byte echo."""
-        if not self.connected or self._transport is None:
-            raise ConnectionError("ZhongHong UDP gateway not connected")
-        frame = P.command(self.active_gateway, function, value, outdoor, indoor)
-        loop = asyncio.get_running_loop()
-        fut = self._acks.get(frame)
-        if fut is None or fut.done():
-            fut = loop.create_future()
-            self._acks[frame] = fut
-        t0 = await self._send(frame, pace=True)
-        try:
-            await asyncio.wait_for(asyncio.shield(fut), self.cfg.ack_timeout)
-        except TimeoutError:
-            if self._acks.get(frame) is fut:
-                del self._acks[frame]
-            with contextlib.suppress(asyncio.InvalidStateError):
-                fut.cancel()
-            raise TimeoutError("ZhongHong gateway did not echo UDP command") from None
-        return max(0.0, (self._clock() - t0) * 1000.0)
-
-    async def query_unit(self, outdoor: int, indoor: int) -> None:
-        await self._send(P.query_one(self.active_gateway, outdoor, indoor))
-
     def stats(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "sessions": self.sessions,
-            "frames": self.frames,
-            "probes": self.probes,
-            "probe_failures": self.probe_failures,
-            "dropped_bytes": self.dropped_bytes,
-            "active_gateway": self.active_gateway,
-            "connected": self.connected,
-        }
+        out = self._base_stats()
+        out["dropped_bytes"] = self.dropped_bytes
         if self.gateway_uid:
             out["gateway_uid"] = self.gateway_uid
         return out
 
 
-class ZhongHongTcpClient:
+class ZhongHongTcpClient(_GatewaySession):
     """Async persistent TCP gateway session (default port 9999)."""
+
+    _task_prefix = "zhonghong_local_tcp"
+    _close_msg = "ZhongHong TCP connection closed"
+    _not_connected_msg = "ZhongHong TCP gateway not connected"
+    _echo_timeout_msg = "ZhongHong gateway did not echo TCP command"
 
     def __init__(
         self,
@@ -485,87 +573,39 @@ class ZhongHongTcpClient:
         clock: Callable[[], float] = time.monotonic,
         open_connection: Callable[..., Any] | None = None,
     ) -> None:
-        self.cfg = cfg
-        self._on_frame = on_frame
-        self._on_state = on_state or (lambda _c, _e: None)
-        self._on_rtt = on_rtt or (lambda _ms: None)
-        self._clock = clock
+        initial_gw = cfg.gateway_addr if cfg.gateway_addr > 0 else P.DEFAULT_TCP_GATEWAY_ADDR
+        super().__init__(
+            cfg,
+            initial_gateway=initial_gw,
+            on_frame=on_frame,
+            on_state=on_state,
+            on_rtt=on_rtt,
+            clock=clock,
+        )
         self._open = open_connection or asyncio.open_connection
-        self._backoff = Backoff(cfg.backoff_min, cfg.backoff_max)
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._stopped = True
-        self._send_lock = asyncio.Lock()
-        self._last_cmd_ts: float | None = None
-        self._probe_sent_at: float | None = None
-        self._acks: dict[bytes, asyncio.Future[None]] = {}
-        self._got_frame = asyncio.Event()
-        self._rx = asyncio.Event()
-
-        initial_gw = cfg.gateway_addr if cfg.gateway_addr > 0 else P.DEFAULT_TCP_GATEWAY_ADDR
-        self.connected = False
-        self.active_gateway = initial_gw
-        self.gateway_uid: str | None = None
-        self.last_rx: float | None = None
-        self.sessions = 0
-        self.frames = 0
-        self.probes = 0
-        self.probe_failures = 0
-        self.last_probe_rtt_ms: float | None = None
         self.decoder = P.FrameReader(None)
 
-    @property
-    def running(self) -> bool:
-        return self._task is not None and not self._task.done()
-
-    async def start(self) -> None:
-        if not self._stopped:
-            return
-        self._stopped = False
-        self._task = asyncio.get_running_loop().create_task(
-            self._run(), name=f"zhonghong_local_tcp:{self.cfg.gateway_key}"
-        )
-
-    async def stop(self) -> None:
-        self._stopped = True
-        task, self._task = self._task, None
-        await finish_cleanup(self._shutdown(task))
-
-    async def _shutdown(self, task: asyncio.Task[None] | None) -> None:
-        await cancel_task(task)
-        await self._close_with("")
-
-    async def _run(self) -> None:
-        while not self._stopped:
-            t0 = self._clock()
-            err = ""
-            try:
-                await self._session()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                err = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            await self._close_with(err)
-            if self._stopped:
-                break
-            delay = self._backoff.after_session(self._clock() - t0)
-            await asyncio.sleep(delay)
-
     async def _close_with(self, err: str) -> None:
-        was_connected = self.connected
-        self.connected = False
-        if was_connected:
-            self._on_state(False, err or "closed")
-        elif err:
-            self._on_state(False, err)
+        self._close_acks_and_notify(err)
         writer, self._writer = self._writer, None
         self._reader = None
-        for fut in self._acks.values():
-            if not fut.done():
-                fut.set_exception(ConnectionError(err or "ZhongHong TCP connection closed"))
-        self._acks.clear()
         await safe_close_writer(writer)
+
+    def _is_link_ready(self) -> bool:
+        return self._writer is not None
+
+    async def _raw_transmit(self, data: bytes) -> None:
+        assert self._writer is not None
+        self._writer.write(data)
+        await asyncio.wait_for(self._writer.drain(), self.cfg.ack_timeout)
+
+    async def _transmit_frame(self, data: bytes, *, pace: bool = False) -> float:
+        return await self._write(data, pace=pace)
+
+    async def _write(self, data: bytes, *, pace: bool = False) -> float:
+        return await self._paced_transmit(data, pace=pace)
 
     async def _session(self) -> None:
         cfg = self.cfg
@@ -637,93 +677,19 @@ class ZhongHongTcpClient:
             self._deliver(self.decoder.feed(chunk))
 
     def _deliver(self, frames: list[P.Frame]) -> None:
-        for frame in frames:
-            self.frames += 1
-            self.active_gateway = frame.gateway
-            self._got_frame.set()
-            if frame.function in P.CONTROL_FUNCTIONS:
-                fut = self._acks.pop(frame.raw, None)
-                if fut is not None and not fut.done():
-                    fut.set_result(None)
-            with contextlib.suppress(Exception):
-                self._on_frame(frame)
+        self._emit_frames(frames, update_active_per_frame=True)
 
     async def _probe_loop(self) -> None:
-        cfg = self.cfg
-        while True:
-            idle = self._clock() - (self.last_rx or 0.0)
-            if idle < cfg.probe_interval:
-                await asyncio.sleep(cfg.probe_interval - idle)
-                continue
-            sent = self._clock()
-            self.probes += 1
-            self._rx.clear()
-            await self._write(P.query_all(self.active_gateway))
-            try:
-                await asyncio.wait_for(self._rx.wait(), cfg.probe_timeout)
-            except TimeoutError:
-                self.probe_failures += 1
-                if self.probe_failures >= cfg.max_probe_failures:
-                    raise TimeoutError(
-                        f"No answer to {self.probe_failures} TCP health probes"
-                    ) from None
-                continue
-            self.probe_failures = 0
-            self.last_probe_rtt_ms = max(0.0, (self._clock() - sent) * 1000.0)
-            self._on_rtt(self.last_probe_rtt_ms)
-
-    async def _write(self, data: bytes, *, pace: bool = False) -> float:
-        writer = self._writer
-        if writer is None:
-            raise ConnectionError("ZhongHong TCP gateway not connected")
-        async with self._send_lock:
-            if pace and self._last_cmd_ts is not None and self.cfg.min_command_gap > 0:
-                gap = self.cfg.min_command_gap - (self._clock() - self._last_cmd_ts)
-                if gap > 0:
-                    await asyncio.sleep(gap)
-            t0 = self._clock()
-            writer.write(data)
-            await asyncio.wait_for(writer.drain(), self.cfg.ack_timeout)
-            if pace:
-                self._last_cmd_ts = self._clock()
-            return t0
-
-    async def send_command(
-        self, function: int, value: int, outdoor: int, indoor: int
-    ) -> float:
-        """Write one value (paced by 100 ms) and await the gateway's 7-byte echo."""
-        if not self.connected or self._writer is None:
-            raise ConnectionError("ZhongHong TCP gateway not connected")
-        frame = P.command(self.active_gateway, function, value, outdoor, indoor)
-        loop = asyncio.get_running_loop()
-        fut = self._acks.get(frame)
-        if fut is None or fut.done():
-            fut = loop.create_future()
-            self._acks[frame] = fut
-        t0 = await self._write(frame, pace=True)
-        try:
-            await asyncio.wait_for(asyncio.shield(fut), self.cfg.ack_timeout)
-        except TimeoutError:
-            if self._acks.get(frame) is fut:
-                del self._acks[frame]
-            with contextlib.suppress(asyncio.InvalidStateError):
-                fut.cancel()
-            raise TimeoutError("ZhongHong gateway did not echo TCP command") from None
-        return max(0.0, (self._clock() - t0) * 1000.0)
-
-    async def query_unit(self, outdoor: int, indoor: int) -> None:
-        await self._write(P.query_one(self.active_gateway, outdoor, indoor))
+        await self._run_probe_loop(
+            self.cfg.probe_interval,
+            "TCP health probes",
+            lambda coro, t: asyncio.wait_for(coro, t) if t is not None else coro,
+        )
 
     def stats(self) -> dict[str, Any]:
-        return {
-            "sessions": self.sessions,
-            "frames": self.frames,
-            "probes": self.probes,
-            "probe_failures": self.probe_failures,
-            "dropped_bytes": self.decoder.dropped,
-            "active_gateway": self.active_gateway,
-            "connected": self.connected,
-        }
+        out = self._base_stats()
+        out["dropped_bytes"] = self.decoder.dropped
+        return out
 
 
 # ------------------------------------------------------------------ ConfigFlow live probe
@@ -742,6 +708,14 @@ class ProbeResult:
     discovered_units: int
     rtt_ms: float
     fell_back: bool = False
+
+
+def _count_discovered_units(frames: list[P.Frame]) -> int:
+    addrs: set[tuple[int, int]] = set()
+    for frame in frames:
+        addrs.update(p.addr for p in frame.presence())
+        addrs.update(s.addr for s in frame.statuses())
+    return len(addrs)
 
 
 async def _probe_udp_once(
@@ -765,9 +739,6 @@ async def _probe_udp_once(
             if frames:
                 frames_seen.extend(frames)
                 got.set()
-            elif uid is not None and gateway_addr == 0:
-                # Keep listening briefly for bus/status frames, or accept UID if bus is empty
-                pass
 
         def error_received(self, exc: Exception) -> None:
             errors.append(exc)
@@ -799,11 +770,12 @@ async def _probe_udp_once(
             raise CannotConnectError(f"No UDP reply from {host}:{port}")
         rtt_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
         detected_gw = frames_seen[0].gateway if frames_seen else gateway_addr
-        addrs: set[tuple[int, int]] = set()
-        for f in frames_seen:
-            addrs.update(p.addr for p in f.presence())
-            addrs.update(s.addr for s in f.statuses())
-        return detected_gw, (uid_holder[0] if uid_holder else None), len(addrs), rtt_ms
+        return (
+            detected_gw,
+            (uid_holder[0] if uid_holder else None),
+            _count_discovered_units(frames_seen),
+            rtt_ms,
+        )
     finally:
         tr.close()
 
@@ -850,11 +822,7 @@ async def _probe_tcp_once(
 
         rtt_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
         detected_gw = frames_seen[0].gateway if frames_seen else first_gw
-        addrs: set[tuple[int, int]] = set()
-        for f in frames_seen:
-            addrs.update(p.addr for p in f.presence())
-            addrs.update(s.addr for s in f.statuses())
-        return detected_gw, None, len(addrs), rtt_ms
+        return detected_gw, None, _count_discovered_units(frames_seen), rtt_ms
     finally:
         await safe_close_writer(writer)
 

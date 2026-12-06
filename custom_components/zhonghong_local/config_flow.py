@@ -101,20 +101,13 @@ def _validate_and_normalize_inputs(
     return cleaned, errors
 
 
-class ZhongHongLocalConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for ZhongHong Local VRF."""
-
-    VERSION = 1
-
-    @staticmethod
-    def async_get_options_flow(config_entry: ConfigEntry) -> ZhongHongLocalOptionsFlow:
-        """Create the options flow handler."""
-        return ZhongHongLocalOptionsFlow(config_entry)
+class _ZhongHongFlowMixin:
+    """Shared validation, gateway probing, and entry payload formatting for UI flows."""
 
     async def _async_probe(
         self, host: str, transport: str, port: int, gateway_addr: int
     ) -> ProbeResult:
-        """Probe the gateway over UDP/TCP (with automatic UDP 43708 <-> TCP 9999 fallback)."""
+        """Probe the gateway over UDP/TCP with automatic UDP 43708 <-> TCP 9999 fallback."""
         return await async_probe_gateway(
             host,
             transport=transport,
@@ -122,16 +115,11 @@ class ZhongHongLocalConfigFlow(ConfigFlow, domain=DOMAIN):
             gateway_addr=gateway_addr,
         )
 
-    async def async_step_user(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Handle the initial setup step."""
-        if user_input is None:
-            return self.async_show_form(step_id="user", data_schema=_build_schema())
-
+    async def _async_validate_and_probe(
+        self, user_input: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], ProbeResult | None, dict[str, str]]:
         cleaned, errors = _validate_and_normalize_inputs(user_input)
         probe: ProbeResult | None = None
-
         if not errors:
             try:
                 probe = await self._async_probe(
@@ -144,7 +132,37 @@ class ZhongHongLocalConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors[CONF_HOST] = "invalid_host"
             except CannotConnectError:
                 errors["base"] = "cannot_connect"
+        return cleaned, probe, errors
 
+    @staticmethod
+    def _build_entry_payload(cleaned: Mapping[str, Any], probe: ProbeResult) -> dict[str, Any]:
+        return {
+            CONF_HOST: probe.host,
+            CONF_TRANSPORT: probe.transport,
+            CONF_PORT: probe.port,
+            CONF_GATEWAY_ADDR: cleaned[CONF_GATEWAY_ADDR],
+            CONF_UNIT_NAMES: cleaned[CONF_UNIT_NAMES],
+        }
+
+
+class ZhongHongLocalConfigFlow(_ZhongHongFlowMixin, ConfigFlow, domain=DOMAIN):
+    """Handle initial setup config flow for ZhongHong Local VRF."""
+
+    VERSION = 1
+
+    @staticmethod
+    def async_get_options_flow(config_entry: ConfigEntry) -> ZhongHongLocalOptionsFlow:
+        """Create the options flow handler."""
+        return ZhongHongLocalOptionsFlow(config_entry)
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the initial setup step."""
+        if user_input is None:
+            return self.async_show_form(step_id="user", data_schema=_build_schema())
+
+        cleaned, probe, errors = await self._async_validate_and_probe(user_input)
         if errors or probe is None:
             return self.async_show_form(
                 step_id="user",
@@ -156,65 +174,31 @@ class ZhongHongLocalConfigFlow(ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(unique_id)
         self._abort_if_unique_id_configured()
 
-        entry_data = {
-            CONF_HOST: probe.host,
-            CONF_TRANSPORT: probe.transport,
-            CONF_PORT: probe.port,
-            CONF_GATEWAY_ADDR: cleaned[CONF_GATEWAY_ADDR],
-            CONF_UNIT_NAMES: cleaned[CONF_UNIT_NAMES],
-        }
         return self.async_create_entry(
             title=f"ZhongHong VRF ({probe.host})",
-            data=entry_data,
+            data=self._build_entry_payload(cleaned, probe),
         )
 
 
-class ZhongHongLocalOptionsFlow(OptionsFlow):
+class ZhongHongLocalOptionsFlow(_ZhongHongFlowMixin, OptionsFlow):
     """Handle runtime options updates for ZhongHong Local VRF."""
 
     def __init__(self, entry: ConfigEntry | None = None) -> None:
         self._entry = entry
-
-    async def _async_probe(
-        self, host: str, transport: str, port: int, gateway_addr: int
-    ) -> ProbeResult:
-        return await async_probe_gateway(
-            host,
-            transport=transport,
-            port=port,
-            gateway_addr=gateway_addr,
-        )
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage gateway connection settings and indoor unit room names."""
         entry = getattr(self, "config_entry", None) or self._entry
-        current: dict[str, Any] = {}
-        if entry is not None:
-            current = {**entry.data, **entry.options}
+        current: dict[str, Any] = {**entry.data, **entry.options} if entry is not None else {}
 
         if user_input is None:
             return self.async_show_form(
                 step_id="init", data_schema=_build_schema(current)
             )
 
-        cleaned, errors = _validate_and_normalize_inputs(user_input)
-        probe: ProbeResult | None = None
-
-        if not errors:
-            try:
-                probe = await self._async_probe(
-                    cleaned[CONF_HOST],
-                    cleaned[CONF_TRANSPORT],
-                    cleaned[CONF_PORT],
-                    cleaned[CONF_GATEWAY_ADDR],
-                )
-            except InvalidHostError:
-                errors[CONF_HOST] = "invalid_host"
-            except CannotConnectError:
-                errors["base"] = "cannot_connect"
-
+        cleaned, probe, errors = await self._async_validate_and_probe(user_input)
         if errors or probe is None:
             return self.async_show_form(
                 step_id="init",
@@ -222,11 +206,6 @@ class ZhongHongLocalOptionsFlow(OptionsFlow):
                 errors=errors,
             )
 
-        updated_options = {
-            CONF_HOST: probe.host,
-            CONF_TRANSPORT: probe.transport,
-            CONF_PORT: probe.port,
-            CONF_GATEWAY_ADDR: cleaned[CONF_GATEWAY_ADDR],
-            CONF_UNIT_NAMES: cleaned[CONF_UNIT_NAMES],
-        }
-        return self.async_create_entry(title="", data=updated_options)
+        return self.async_create_entry(
+            title="", data=self._build_entry_payload(cleaned, probe)
+        )

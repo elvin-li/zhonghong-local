@@ -1,27 +1,10 @@
-"""Clean-room ZhongHong (中弘/中宏) VRF local wire protocol (V2.37 + Keil-EWEB B17).
+"""ZhongHong (中弘/中宏) VRF local wire protocol (V2.37 + Keil-EWEB B17).
 
-Supports both local binary transports exposed by ZhongHong VRF gateways:
-
-* **UDP port 43708**: active on all Keil-EWEB / B17 firmwares (including local-only
-  firmwares where TCP 9999 is closed and HTTP 80 CGI single-connection polling lags).
-* **TCP port 9999**: persistent push socket on firmwares with the TCP server enabled.
-
-Wire frame layout::
+Both binary transports use the same frame layout::
 
     gateway | function | control | count | payload ... | checksum
 
-``checksum`` is the sum of every preceding byte modulo 256.
-
-* ``0x50`` status:
-  * ``control`` ``0x01`` (single), ``0x0F`` (subset), ``0xFF`` (all): ``count`` records of
-    10 bytes ``outdoor, indoor, power, target_c, mode, fan, room_c, error, swing, flags``.
-  * ``control`` ``0x02`` (bus presence): ``count`` records of 3 bytes
-    ``outdoor, indoor, online`` (``0x01`` online, ``0x02`` offline).
-* ``0x31`` power, ``0x32`` target temperature, ``0x33`` mode, ``0x34`` fan speed,
-  ``0x35`` swing: new value in ``control``, ``count = 1``, payload ``outdoor, indoor``.
-  The gateway echoes single-unit writes byte for byte.
-* ``0xB0`` gateway identity query on UDP 43708 (``FF B0 00 00 00 00 AF``): gateway replies
-  with its 16-byte hardware UID.
+``checksum`` is ``sum(preceding_bytes) & 0xFF``.
 """
 from __future__ import annotations
 
@@ -29,7 +12,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 DEFAULT_TCP_PORT = 9999
-DEFAULT_PORT = DEFAULT_TCP_PORT
 DEFAULT_UDP_PORT = 43708
 DEFAULT_TCP_GATEWAY_ADDR = 1
 DEFAULT_UDP_GATEWAY_ADDR = 0
@@ -281,7 +263,7 @@ class FrameReader:
     def _drain(self) -> Iterator[Frame]:
         buf = self._buf
         while True:
-            if len(buf) >= 2 and buf[0] == 0x12 and buf[1] == 0x34 and self.gateway != 0x12:
+            if len(buf) >= 2 and buf[:2] == HEARTBEAT_BYTES and self.gateway != HEARTBEAT_BYTES[0]:
                 del buf[:2]
                 self.heartbeats += 1
                 continue

@@ -1,33 +1,17 @@
 """Diagnostics support for ZhongHong Local VRF with IP/host redaction."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.components.diagnostics import async_redact_data
+
 from . import protocol as P
-from .const import CONF_HOST, DOMAIN, RAW_TO_FAN_MODE, infer_suggested_area
-from .hub import ZhongHongHub
+from .const import CONF_HOST, RAW_TO_FAN_MODE, infer_suggested_area
+from .entity import get_hub
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
-
-try:
-    from homeassistant.components.diagnostics import async_redact_data
-except ImportError:  # pragma: no cover - fallback for standalone execution
-    REDACTED = "**REDACTED**"
-
-    def async_redact_data(data: Any, to_redact: Iterable[Any]) -> Any:
-        keys = set(to_redact)
-        if isinstance(data, Mapping):
-            return {
-                k: (REDACTED if k in keys else async_redact_data(v, keys))
-                for k, v in data.items()
-            }
-        if isinstance(data, list):
-            return [async_redact_data(x, keys) for x in data]
-        return data
-
 
 TO_REDACT = frozenset({CONF_HOST, "ip", "gateway_uid", "serial_number"})
 
@@ -36,25 +20,23 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
     """Return redacted diagnostics for a ZhongHong Local VRF config entry."""
-    hub: ZhongHongHub | None = getattr(entry, "runtime_data", None) or hass.data.get(
-        DOMAIN, {}
-    ).get(entry.entry_id)
+    hub = get_hub(hass, entry)
 
-    payload: dict[str, Any] = {
-        "entry": {
-            "entry_id": entry.entry_id,
-            "title": CONF_HOST,  # replaced below after redacting host inside title
-            "data": dict(entry.data),
-            "options": dict(entry.options),
-        },
-    }
     raw_host = str(
         entry.options.get(CONF_HOST) or entry.data.get(CONF_HOST) or ""
     ).strip()
     title = entry.title or ""
     if raw_host and raw_host in title:
         title = title.replace(raw_host, "**REDACTED**")
-    payload["entry"]["title"] = title
+
+    payload: dict[str, Any] = {
+        "entry": {
+            "entry_id": entry.entry_id,
+            "title": title,
+            "data": dict(entry.data),
+            "options": dict(entry.options),
+        },
+    }
 
     if hub is not None:
         stats = hub.client.stats()

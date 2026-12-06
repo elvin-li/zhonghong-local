@@ -17,7 +17,7 @@ INTEGRATION = ROOT / "custom_components" / "zhonghong_local"
 LICENSE_FILE = ROOT / "LICENSE"
 _SKIP_DIRS = {"__pycache__", ".pytest_cache", ".ruff_cache"}
 _SKIP_SUFFIXES = {".pyc", ".pyo"}
-_SKIP_NAMES = {".DS_Store"}
+_SKIP_NAMES = {".DS_Store", "strings.json"}
 _FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 
 
@@ -37,6 +37,8 @@ def collect_entries(
         if not path.is_file() or (_SKIP_DIRS & set(rel.parts)):
             continue
         if path.suffix in _SKIP_SUFFIXES or path.name in _SKIP_NAMES:
+            continue
+        if rel.parts[0] == "brand" and path.suffix.lower() == ".svg":
             continue
         entries.append((path, rel.as_posix()))
     if not license_path.is_file():

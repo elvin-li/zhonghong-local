@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 import re
 
+from . import protocol as P
+
 DOMAIN = "zhonghong_local"
 PLATFORMS: tuple[str, ...] = ("climate", "sensor")
 
@@ -17,9 +19,9 @@ TRANSPORT_UDP = "udp"
 TRANSPORT_TCP = "tcp"
 TRANSPORTS: tuple[str, ...] = (TRANSPORT_UDP, TRANSPORT_TCP)
 
-DEFAULT_UDP_PORT = 43708
-DEFAULT_TCP_PORT = 9999
-DEFAULT_PORT = 0  # 0 = automatic protocol default (43708 for UDP, 9999 for TCP)
+DEFAULT_UDP_PORT = P.DEFAULT_UDP_PORT
+DEFAULT_TCP_PORT = P.DEFAULT_TCP_PORT
+DEFAULT_PORT = 0  # 0 selects the protocol default (43708 UDP / 9999 TCP)
 DEFAULT_GATEWAY_ADDR = 0  # 0 = auto-detect
 
 MANUFACTURER = "ZhongHong (中弘)"
@@ -38,41 +40,20 @@ FAN_MEDIUM = "medium"
 FAN_MEDIUM_HIGH = "medium_high"
 FAN_HIGH = "high"
 
-FAN_MODES: list[str] = [
-    FAN_AUTO,
-    FAN_BREEZE,
-    FAN_LOW,
-    FAN_MEDIUM_LOW,
-    FAN_MEDIUM,
-    FAN_MEDIUM_HIGH,
-    FAN_HIGH,
-]
+FAN_MODES: list[str] = list(P.FANS.values())
 
-RAW_TO_FAN_MODE: dict[int, str] = {
-    0x00: FAN_AUTO,
-    0x06: FAN_BREEZE,
-    0x04: FAN_LOW,
-    0x05: FAN_MEDIUM_LOW,
-    0x02: FAN_MEDIUM,
-    0x03: FAN_MEDIUM_HIGH,
-    0x01: FAN_HIGH,
-}
+RAW_TO_FAN_MODE: dict[int, str] = dict(P.FANS)
 
-FAN_MODE_TO_RAW: dict[str, int] = {
-    FAN_AUTO: 0x00,
-    FAN_BREEZE: 0x06,
+FAN_MODE_TO_RAW: dict[str, int] = {name: raw for raw, name in P.FANS.items()} | {
     FAN_DIFFUSE: 0x06,
-    FAN_LOW: 0x04,
-    FAN_MEDIUM_LOW: 0x05,
-    FAN_MEDIUM: 0x02,
-    FAN_MEDIUM_HIGH: 0x03,
-    FAN_HIGH: 0x01,
 }
 
 _GENERIC_NAME_RE = re.compile(
     r"^(?:空调|中央空调|室内机|内机|indoor\s*unit|unit|vrf|hvac|ac)?[\s\-_#:：]*\d+[\-_.]\d+$",
     re.IGNORECASE,
 )
+_EMBEDDED_ADDR_RE = re.compile(r"\d+\s*[-_.]\s*\d+")
+_SPLIT_MAPPING_RE = re.compile(r"[\r\n,;；，]+")
 
 _HVAC_SUFFIXES: tuple[str, ...] = (
     "中央空调室内机",
@@ -127,8 +108,7 @@ def infer_suggested_area(name: str | None) -> str | None:
                 return prefix
             return None
 
-    # Custom room-only label such as "餐厅" or "主卧"
-    if not re.search(r"\d+\s*[-_.]\s*\d+", cleaned):
+    if not _EMBEDDED_ADDR_RE.search(cleaned):
         return cleaned
     return None
 
@@ -150,8 +130,7 @@ def parse_unit_names(raw: str | Mapping[str, str] | None) -> dict[tuple[int, int
         return out_map
 
     result: dict[tuple[int, int], str] = {}
-    chunks = re.split(r"[\r\n,;；，]+", str(raw))
-    for chunk in chunks:
+    for chunk in _SPLIT_MAPPING_RE.split(str(raw)):
         line = chunk.strip()
         if not line or line.startswith("#"):
             continue

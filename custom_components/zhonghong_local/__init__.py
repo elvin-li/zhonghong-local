@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .const import DOMAIN, PLATFORMS
+from .entity import get_hub
 from .hub import ZhongHongHub
 
 if TYPE_CHECKING:
@@ -27,12 +28,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a ZhongHong Local VRF config entry and close sockets cleanly."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hub: ZhongHongHub | None = getattr(entry, "runtime_data", None) or hass.data.get(
-            DOMAIN, {}
-        ).pop(entry.entry_id, None)
+        hub = get_hub(hass, entry)
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         if hub is not None:
             await hub.async_stop()
-        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         entry.runtime_data = None
     return unload_ok
 

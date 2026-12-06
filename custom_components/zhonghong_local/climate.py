@@ -8,20 +8,24 @@ from homeassistant.components.climate import (
     ClimateEntityFeature,
     HVACMode,
 )
-from homeassistant.const import ATTR_TEMPERATURE, STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperature
-from homeassistant.core import callback
+from homeassistant.const import (
+    ATTR_TEMPERATURE,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    UnitOfTemperature,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import protocol as P
 from .const import (
     CLIMATE_TRANSLATION_KEY,
-    DOMAIN,
     FAN_MODES,
     FAN_MODE_TO_RAW,
     RAW_TO_FAN_MODE,
 )
-from .hub import UnitState, ZhongHongHub
+from .entity import ZhongHongUnitEntity, async_setup_unit_entities, get_hub
+from .hub import ZhongHongHub
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -49,33 +53,17 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up ZhongHong VRF climate entities and subscribe to live unit discovery."""
-    hub: ZhongHongHub = getattr(entry, "runtime_data", None) or hass.data[DOMAIN][entry.entry_id]
-    known: set[tuple[int, int]] = set()
-
-    @callback
-    def _add_unit(addr: tuple[int, int]) -> None:
-        if addr in known:
-            return
-        known.add(addr)
-        async_add_entities([ZhongHongClimateEntity(hub, addr[0], addr[1])])
-
-    initial_addrs = sorted(hub.units)
-    initial_entities: list[ZhongHongClimateEntity] = []
-    for addr in initial_addrs:
-        known.add(addr)
-        initial_entities.append(ZhongHongClimateEntity(hub, addr[0], addr[1]))
-    if initial_entities:
-        async_add_entities(initial_entities)
-
-    entry.async_on_unload(hub.async_add_unit_listener(_add_unit))
+    hub = get_hub(hass, entry)
+    assert hub is not None
+    async_setup_unit_entities(
+        hub, entry, async_add_entities, lambda h, o, i: ZhongHongClimateEntity(h, o, i)
+    )
 
 
-class ZhongHongClimateEntity(ClimateEntity, RestoreEntity):
+class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
     """Representation of a ZhongHong VRF indoor air-conditioning unit."""
 
-    _attr_has_entity_name = True
     _attr_name = None
-    _attr_should_poll = False
     _attr_translation_key = CLIMATE_TRANSLATION_KEY
     _enable_turn_on_off_backwards_compatibility = False
     _attr_target_temperature_step = 1.0
@@ -105,33 +93,16 @@ class ZhongHongClimateEntity(ClimateEntity, RestoreEntity):
         _attr_max_temp = float(P.TEMP_MAX)
 
     def __init__(self, hub: ZhongHongHub, outdoor: int, indoor: int) -> None:
-        self._hub = hub
-        self._outdoor = outdoor
-        self._indoor = indoor
-        self._addr = (outdoor, indoor)
-        self._attr_unique_id = f"{hub.entry.entry_id}_{outdoor}_{indoor}"
-        self._attr_device_info = hub.unit_device_info(outdoor, indoor)
+        super().__init__(hub, outdoor, indoor)
 
         self._restored_hvac_mode: HVACMode | None = None
         self._restored_target_temp: float | None = None
         self._restored_current_temp: float | None = None
         self._restored_fan_mode: str | None = None
 
-    @property
-    def _unit(self) -> UnitState | None:
-        return self._hub.units.get(self._addr)
-
-    @property
-    def available(self) -> bool:
-        unit = self._unit
-        return unit is not None and unit.online
-
     async def async_added_to_hass(self) -> None:
         """Subscribe to push updates and restore last state until first live frame."""
         await super().async_added_to_hass()
-        self.async_on_remove(
-            self._hub.async_add_state_listener(self._addr, self._handle_hub_update)
-        )
 
         unit = self._unit
         if unit is not None and unit.has_status:
@@ -159,10 +130,6 @@ class ZhongHongClimateEntity(ClimateEntity, RestoreEntity):
         raw_fan_name = attrs.get("fan_mode")
         if isinstance(raw_fan_name, str) and raw_fan_name in FAN_MODE_TO_RAW:
             self._restored_fan_mode = RAW_TO_FAN_MODE[FAN_MODE_TO_RAW[raw_fan_name]]
-
-    @callback
-    def _handle_hub_update(self) -> None:
-        self.async_write_ha_state()
 
     @property
     def hvac_mode(self) -> HVACMode | None:
