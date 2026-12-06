@@ -2,6 +2,13 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.3] - 2026-12-06
+
+### Changed
+- **Minimum Home Assistant `2026.9.0`**: Raised the minimum supported Home Assistant version in `hacs.json` and documentation to `2026.9.0`.
+- **HA `2026.9+` Native APIs**: Standardized on typed `ZhongHongConfigEntry = ConfigEntry[ZhongHongHub]` (`entry.runtime_data`), removed `hass.data[DOMAIN]` fallback storage, and used native `ClimateEntity` temperature attributes (`native_*`) and `ClimateEntityFeature.TURN_ON`/`TURN_OFF` directly without pre-`2026.9` compatibility shims.
+- **Modular Subpackage Structure**: Reorganized internal integration modules under `transport/` (`protocol.py`, `client.py`) and `core/` (`hub.py`, `entity.py`) using static relative imports while keeping root Home Assistant contract and platform files intact.
+
 ## [0.1.2] - 2026-12-06
 
 ### Changed
