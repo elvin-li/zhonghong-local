@@ -73,6 +73,9 @@
 
 ### 方式一：通过 HACS 安装（推荐）
 
+已安装 HACS 时，可点击按钮快速打开仓库：
+[![在 HACS 中打开 ZhongHong Local VRF 仓库](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=elvin-li&repository=zhonghong-local&category=integration)
+
 1. 打开 Home Assistant 中的 **HACS** -> 点击右上角菜单 **Custom repositories（自定义存储库）**。
 2. 填入仓库地址：`https://github.com/elvin-li/zhonghong-local`，类别选择 **Integration（集成）**，点击添加。
 3. 在 HACS 中搜索 **`ZhongHong Local VRF`** 并点击下载（自动拉取 Release 独立压缩包 `zhonghong_local.zip`，零 pip 依赖）。
@@ -87,6 +90,9 @@
 ---
 
 ## ⚙️ 图形化配置指南
+
+可点击按钮直接添加集成（或按下面步骤手动添加）：
+[![添加 ZhongHong Local VRF 集成](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=zhonghong_local)
 
 1. 进入 **设置 (Settings) -> 设备与服务 (Devices & Services) -> 添加集成 (Add Integration)**。
 2. 搜索 **`ZhongHong Local VRF`** 或 **`中弘中央空调本地直连`**。
@@ -151,9 +157,15 @@
 
 ### Installation (HACS)
 
+If HACS is installed, open the repository with one click:
+[![Open in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=elvin-li&repository=zhonghong-local&category=integration)
+
 1. In **HACS**, add `https://github.com/elvin-li/zhonghong-local` as a **Custom Repository** (Category: **Integration**).
 2. Install **ZhongHong Local VRF** and restart Home Assistant.
 3. Go to **Settings -> Devices & Services -> Add Integration -> ZhongHong Local VRF**, enter your gateway IP (for example `10.0.0.9`), keep transport on **UDP 43708** (default), and submit.
+
+Or add the integration directly:
+[![Add integration to Home Assistant](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=zhonghong_local)
 
 ---
 
