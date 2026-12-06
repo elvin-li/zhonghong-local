@@ -3,20 +3,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .const import DOMAIN, PLATFORMS
-from .entity import get_hub
-from .hub import ZhongHongHub
+from .const import PLATFORMS
+from .core import ZhongHongConfigEntry, ZhongHongHub, get_hub
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: ZhongHongConfigEntry) -> bool:
     """Set up ZhongHong Local VRF from a config entry."""
     hub = ZhongHongHub(hass, entry)
     entry.runtime_data = hub
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
 
     await hub.async_start()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -24,18 +21,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: ZhongHongConfigEntry) -> bool:
     """Unload a ZhongHong Local VRF config entry and close sockets cleanly."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hub = get_hub(hass, entry)
-        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        hub = get_hub(entry)
         if hub is not None:
             await hub.async_stop()
         entry.runtime_data = None
     return unload_ok
 
 
-async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def _async_reload_entry(hass: HomeAssistant, entry: ZhongHongConfigEntry) -> None:
     """Reload config entry when options are updated."""
     await hass.config_entries.async_reload(entry.entry_id)

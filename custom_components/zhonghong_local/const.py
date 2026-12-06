@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import re
 
-from . import protocol as P
+from .transport import protocol as P
 
 DOMAIN = "zhonghong_local"
 PLATFORMS: tuple[str, ...] = ("climate", "sensor")
@@ -15,14 +15,14 @@ CONF_PORT = "port"
 CONF_GATEWAY_ADDR = "gateway_addr"
 CONF_UNIT_NAMES = "unit_names"
 
-TRANSPORT_UDP = "udp"
-TRANSPORT_TCP = "tcp"
+TRANSPORT_UDP = P.TRANSPORT_UDP
+TRANSPORT_TCP = P.TRANSPORT_TCP
 TRANSPORTS: tuple[str, ...] = (TRANSPORT_UDP, TRANSPORT_TCP)
 
 DEFAULT_UDP_PORT = P.DEFAULT_UDP_PORT
 DEFAULT_TCP_PORT = P.DEFAULT_TCP_PORT
-DEFAULT_PORT = 0  # 0 selects the protocol default (43708 UDP / 9999 TCP)
-DEFAULT_GATEWAY_ADDR = 0  # 0 = auto-detect
+DEFAULT_PORT = P.DEFAULT_PORT
+DEFAULT_GATEWAY_ADDR = P.DEFAULT_GATEWAY_ADDR
 
 MANUFACTURER = "ZhongHong (中弘)"
 GATEWAY_MODEL_UDP = "VRF Local Gateway (UDP 43708)"

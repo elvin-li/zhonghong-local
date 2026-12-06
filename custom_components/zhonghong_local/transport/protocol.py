@@ -11,6 +11,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+TRANSPORT_UDP = "udp"
+TRANSPORT_TCP = "tcp"
+DEFAULT_PORT = 0  # 0 selects the protocol default (43708 UDP / 9999 TCP)
+DEFAULT_GATEWAY_ADDR = 0  # 0 = auto-detect
 DEFAULT_TCP_PORT = 9999
 DEFAULT_UDP_PORT = 43708
 DEFAULT_TCP_GATEWAY_ADDR = 1

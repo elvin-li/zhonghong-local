@@ -13,9 +13,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from . import protocol as P
-from .client import GatewayConfig, ZhongHongTcpClient, ZhongHongUdpClient
-from .const import (
+from ..const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
     CONF_PORT,
@@ -33,6 +31,12 @@ from .const import (
     default_unit_name,
     infer_suggested_area,
     parse_unit_names,
+)
+from ..transport import (
+    GatewayConfig,
+    ZhongHongTcpClient,
+    ZhongHongUdpClient,
+    protocol as P,
 )
 
 if TYPE_CHECKING:

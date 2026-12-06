@@ -6,8 +6,6 @@ import time
 
 import pytest
 
-from custom_components.zhonghong_local import protocol as P
-from custom_components.zhonghong_local.client import GatewayConfig, ZhongHongUdpClient
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -18,7 +16,12 @@ from custom_components.zhonghong_local.const import (
     TRANSPORT_TCP,
     TRANSPORT_UDP,
 )
-from custom_components.zhonghong_local.hub import ZhongHongHub
+from custom_components.zhonghong_local.core import ZhongHongHub
+from custom_components.zhonghong_local.transport import (
+    GatewayConfig,
+    ZhongHongUdpClient,
+    protocol as P,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.exceptions import HomeAssistantError
 from tests.fake_gateway import FakeTcpGateway, FakeUdpGateway, FakeUnit, status_frame
@@ -193,7 +196,7 @@ async def test_tcp_push_live_discovery_write_revert_and_grace(hass) -> None:
 async def test_tcp_auto_gateway_fallback_to_gw0_and_probe(
     hass, configured_gw: int
 ) -> None:
-    from custom_components.zhonghong_local.client import async_probe_gateway
+    from custom_components.zhonghong_local.transport.client import async_probe_gateway
 
     fake = await FakeTcpGateway(
         [FakeUnit(1, 1, on=0, target=25, mode=P.MODE_COOL, fan=0x04, room=24)],

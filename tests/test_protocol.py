@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import pytest
 
-from custom_components.zhonghong_local import protocol as P
-from custom_components.zhonghong_local.client import InvalidHostError, validate_host
 from custom_components.zhonghong_local.const import (
     format_unit_names,
     infer_suggested_area,
     parse_unit_names,
+)
+from custom_components.zhonghong_local.transport import (
+    InvalidHostError,
+    protocol as P,
+    validate_host,
 )
 from tests.fake_gateway import FakeUnit, bus_frame, status_frame
 

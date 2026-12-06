@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from . import protocol as P
-from .const import (
+from .protocol import (
     DEFAULT_GATEWAY_ADDR,
     DEFAULT_PORT,
     DEFAULT_TCP_PORT,

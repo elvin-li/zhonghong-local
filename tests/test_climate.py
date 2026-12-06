@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from custom_components.zhonghong_local import protocol as P
+from custom_components.zhonghong_local.transport import protocol as P
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -178,14 +178,13 @@ async def test_climate_restore_entity_before_gateway_answers(hass) -> None:
             )
         }
 
-        from custom_components.zhonghong_local.hub import ZhongHongHub
+        from custom_components.zhonghong_local.core import ZhongHongHub
 
         hub = ZhongHongHub(hass, entry)
         hub.cfg.connect_timeout = 0.15
         hub.cfg.backoff_min = 0.05
         hub.cfg.backoff_max = 0.1
         entry.runtime_data = hub
-        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
         await hub.async_start(initial_wait=0.1)
         await hass.config_entries.async_forward_entry_setups(entry, ("climate",))
         await asyncio.sleep(0.05)

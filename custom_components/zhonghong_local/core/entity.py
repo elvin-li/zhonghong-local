@@ -4,28 +4,26 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import callback
 from homeassistant.helpers.entity import Entity
 
-from .const import DOMAIN
 from .hub import UnitState, ZhongHongHub
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
-    from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+type ZhongHongConfigEntry = ConfigEntry[ZhongHongHub]
 
-def get_hub(hass: HomeAssistant, entry: ConfigEntry) -> ZhongHongHub | None:
-    """Return the active ZhongHongHub for *entry* if loaded."""
-    return getattr(entry, "runtime_data", None) or hass.data.get(DOMAIN, {}).get(
-        entry.entry_id
-    )
+
+def get_hub(entry: ZhongHongConfigEntry) -> ZhongHongHub | None:
+    """Return the active ZhongHongHub stored on *entry*."""
+    return getattr(entry, "runtime_data", None)
 
 
 def async_setup_unit_entities(
     hub: ZhongHongHub,
-    entry: ConfigEntry,
+    entry: ZhongHongConfigEntry,
     async_add_entities: AddEntitiesCallback,
     factory: Callable[[ZhongHongHub, int, int], Entity],
     extra: Iterable[Entity] = (),

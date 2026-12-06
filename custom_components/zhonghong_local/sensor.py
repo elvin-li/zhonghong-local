@@ -7,22 +7,26 @@ from homeassistant.components.sensor import SensorEntity, SensorStateClass
 from homeassistant.const import EntityCategory
 from homeassistant.core import callback
 
-from .entity import ZhongHongUnitEntity, async_setup_unit_entities, get_hub
-from .hub import ZhongHongHub
+from .core import (
+    ZhongHongConfigEntry,
+    ZhongHongHub,
+    ZhongHongUnitEntity,
+    async_setup_unit_entities,
+    get_hub,
+)
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ZhongHongConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up gateway RTT sensor and per-unit fault code sensors."""
-    hub = get_hub(hass, entry)
+    hub = get_hub(entry)
     assert hub is not None
     async_setup_unit_entities(
         hub,

@@ -17,18 +17,22 @@ from homeassistant.const import (
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from . import protocol as P
 from .const import (
     CLIMATE_TRANSLATION_KEY,
     FAN_MODES,
     FAN_MODE_TO_RAW,
     RAW_TO_FAN_MODE,
 )
-from .entity import ZhongHongUnitEntity, async_setup_unit_entities, get_hub
-from .hub import ZhongHongHub
+from .core import (
+    ZhongHongConfigEntry,
+    ZhongHongHub,
+    ZhongHongUnitEntity,
+    async_setup_unit_entities,
+    get_hub,
+)
+from .transport import protocol as P
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -49,11 +53,11 @@ HVAC_MODE_TO_RAW: dict[HVACMode, int] = {
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ZhongHongConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up ZhongHong VRF climate entities and subscribe to live unit discovery."""
-    hub = get_hub(hass, entry)
+    hub = get_hub(entry)
     assert hub is not None
     async_setup_unit_entities(
         hub, entry, async_add_entities, lambda h, o, i: ZhongHongClimateEntity(h, o, i)
@@ -65,7 +69,6 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
 
     _attr_name = None
     _attr_translation_key = CLIMATE_TRANSLATION_KEY
-    _enable_turn_on_off_backwards_compatibility = False
     _attr_target_temperature_step = 1.0
     _attr_hvac_modes = [
         HVACMode.OFF,
@@ -82,15 +85,9 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
         | ClimateEntityFeature.TURN_ON
         | ClimateEntityFeature.TURN_OFF
     )
-
-    if hasattr(ClimateEntity, "native_current_temperature"):
-        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
-        _attr_native_min_temp = float(P.TEMP_MIN)
-        _attr_native_max_temp = float(P.TEMP_MAX)
-    else:
-        _attr_temperature_unit = UnitOfTemperature.CELSIUS
-        _attr_min_temp = float(P.TEMP_MIN)
-        _attr_max_temp = float(P.TEMP_MAX)
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_min_temp = float(P.TEMP_MIN)
+    _attr_native_max_temp = float(P.TEMP_MAX)
 
     def __init__(self, hub: ZhongHongHub, outdoor: int, indoor: int) -> None:
         super().__init__(hub, outdoor, indoor)
@@ -229,12 +226,3 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
     async def async_turn_off(self) -> None:
         """Turn the indoor unit off."""
         await self._hub.async_write_unit(self._outdoor, self._indoor, on=False)
-
-
-if not hasattr(ClimateEntity, "native_current_temperature"):
-    ZhongHongClimateEntity.current_temperature = (  # type: ignore[assignment]
-        ZhongHongClimateEntity.native_current_temperature
-    )
-    ZhongHongClimateEntity.target_temperature = (  # type: ignore[assignment]
-        ZhongHongClimateEntity.native_target_temperature
-    )

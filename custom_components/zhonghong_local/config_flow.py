@@ -14,7 +14,6 @@ from homeassistant.helpers.selector import (
 )
 import voluptuous as vol
 
-from .client import CannotConnectError, InvalidHostError, ProbeResult, async_probe_gateway
 from .const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -29,6 +28,7 @@ from .const import (
     format_unit_names,
     parse_unit_names,
 )
+from .transport import CannotConnectError, InvalidHostError, ProbeResult, async_probe_gateway
 
 
 def _build_schema(defaults: Mapping[str, Any] | None = None) -> vol.Schema:

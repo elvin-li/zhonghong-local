@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from custom_components.zhonghong_local import protocol as P
+from custom_components.zhonghong_local.transport import protocol as P
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,

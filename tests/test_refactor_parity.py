@@ -1,11 +1,6 @@
 """Parity tests guarding internal refactors across const, entity, and client."""
 from __future__ import annotations
 
-from custom_components.zhonghong_local.client import (
-    GatewayConfig,
-    ZhongHongTcpClient,
-    ZhongHongUdpClient,
-)
 from custom_components.zhonghong_local.climate import ZhongHongClimateEntity
 from custom_components.zhonghong_local.const import (
     CONF_HOST,
@@ -24,9 +19,13 @@ from custom_components.zhonghong_local.const import (
     TRANSPORT_TCP,
     TRANSPORT_UDP,
 )
-from custom_components.zhonghong_local.entity import get_hub
-from custom_components.zhonghong_local.hub import ZhongHongHub
+from custom_components.zhonghong_local.core import ZhongHongHub, get_hub
 from custom_components.zhonghong_local.sensor import ZhongHongFaultSensor
+from custom_components.zhonghong_local.transport import (
+    GatewayConfig,
+    ZhongHongTcpClient,
+    ZhongHongUdpClient,
+)
 from homeassistant.config_entries import ConfigEntry
 
 
@@ -61,17 +60,13 @@ def test_fan_mode_tables_parity() -> None:
     }
 
 
-def test_get_hub_prefers_runtime_data_then_hass_data(hass) -> None:
+def test_get_hub_reads_runtime_data(hass) -> None:
     entry = ConfigEntry(domain=DOMAIN, title="ZhongHong VRF", data={CONF_HOST: "127.0.0.1"})
-    assert get_hub(hass, entry) is None
+    assert get_hub(entry) is None
 
-    fallback_hub = ZhongHongHub(hass, entry)
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = fallback_hub
-    assert get_hub(hass, entry) is fallback_hub
-
-    primary_hub = ZhongHongHub(hass, entry)
-    entry.runtime_data = primary_hub
-    assert get_hub(hass, entry) is primary_hub
+    hub = ZhongHongHub(hass, entry)
+    entry.runtime_data = hub
+    assert get_hub(entry) is hub
 
 
 def test_udp_and_tcp_client_stats_keys_parity() -> None:

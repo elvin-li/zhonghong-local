@@ -5,22 +5,21 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.diagnostics import async_redact_data
 
-from . import protocol as P
 from .const import CONF_HOST, RAW_TO_FAN_MODE, infer_suggested_area
-from .entity import get_hub
+from .core import ZhongHongConfigEntry, get_hub
+from .transport import protocol as P
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
 TO_REDACT = frozenset({CONF_HOST, "ip", "gateway_uid", "serial_number"})
 
 
 async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: ConfigEntry
+    hass: HomeAssistant, entry: ZhongHongConfigEntry
 ) -> dict[str, Any]:
     """Return redacted diagnostics for a ZhongHong Local VRF config entry."""
-    hub = get_hub(hass, entry)
+    hub = get_hub(entry)
 
     raw_host = str(
         entry.options.get(CONF_HOST) or entry.data.get(CONF_HOST) or ""

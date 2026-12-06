@@ -44,7 +44,7 @@ def test_hacs_json_configuration() -> None:
     hacs = json.loads((ROOT / "hacs.json").read_text(encoding="utf-8"))
     assert hacs["zip_release"] is True
     assert hacs["filename"] == "zhonghong_local.zip"
-    assert hacs["homeassistant"] == "2024.7.0"
+    assert hacs["homeassistant"] == "2026.9.0"
 
 
 def test_strings_and_translations_parity_and_fan_modes() -> None:

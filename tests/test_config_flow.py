@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from custom_components.zhonghong_local.client import async_probe_gateway
+from custom_components.zhonghong_local.transport.client import async_probe_gateway
 from custom_components.zhonghong_local.config_flow import ZhongHongLocalConfigFlow
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
