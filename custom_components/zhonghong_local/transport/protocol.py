@@ -344,6 +344,45 @@ def payload_len(function: int, control: int, count: int) -> int | None:
     return None
 
 
+def _starts_valid_frame(buf: bytearray, offset: int) -> bool:
+    """Return True when ``buf[offset:]`` begins with a complete valid frame."""
+    rem = len(buf) - offset
+    if rem < 7:
+        return False
+    fn, ctl, n = buf[offset + 1], buf[offset + 2], buf[offset + 3]
+    if n == 0:
+        return False
+    if (
+        n == 0xFF
+        and (fn == FN_STATUS or fn in CONTROL_FUNCTIONS)
+        and buf[offset + 4] == 0xFF
+        and buf[offset + 5] == 0xFF
+    ):
+        return buf[offset + 6] == (sum(buf[offset : offset + 6]) & 0xFF)
+    plen = payload_len(fn, ctl, n)
+    if plen is None:
+        return False
+    total = HEADER_LEN + plen + 1
+    if rem < total:
+        return False
+    return (sum(buf[offset : offset + total - 1]) & 0xFF) == buf[offset + total - 1]
+
+
+def is_empty_status_frame(data: bytes | bytearray, gateway: int | None = None) -> int | None:
+    """Return gateway byte if *data* contains a valid 5-byte empty status reply (count == 0)."""
+    for i in range(len(data) - 4):
+        gw = data[i]
+        if (
+            (gateway is None or gw == gateway)
+            and data[i + 1] == FN_STATUS
+            and data[i + 2] in _STATUS_RECORD_LEN
+            and data[i + 3] == 0
+            and ((gw + FN_STATUS + data[i + 2]) & 0xFF) == data[i + 4]
+        ):
+            return gw
+    return None
+
+
 def _is_heartbeat_head(buf: bytearray, gateway: int | None) -> bool | None:
     """Disambiguate leading ``0x12 0x34`` between TCP heartbeat and ``gw=0x12 FN_FAN``."""
     if gateway is not None and gateway != _HB0:
@@ -359,6 +398,8 @@ def _is_heartbeat_head(buf: bytearray, gateway: int | None) -> bool | None:
         if n == 0xFF:
             if len(buf) < 7 and buf[4:6].count(0xFF) == len(buf) - 4:
                 return None
+            return True
+        if len(buf) >= 7 and _starts_valid_frame(buf, 2):
             return True
     need = HEADER_LEN + _ADDR_RECORD_LEN * n + 1
     if len(buf) < need:

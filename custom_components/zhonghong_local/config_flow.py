@@ -113,6 +113,8 @@ class _ZhongHongFlowMixin:
             transport=transport,
             port=port,
             gateway_addr=gateway_addr,
+            timeout=2.5,
+            tcp_timeout=8.0,
         )
 
     async def _async_validate_and_probe(
@@ -136,11 +138,14 @@ class _ZhongHongFlowMixin:
 
     @staticmethod
     def _build_entry_payload(cleaned: Mapping[str, Any], probe: ProbeResult) -> dict[str, Any]:
+        gateway_addr = cleaned[CONF_GATEWAY_ADDR]
+        if gateway_addr == 0 and probe.gateway_addr not in (0, 1):
+            gateway_addr = probe.gateway_addr
         return {
             CONF_HOST: probe.host,
             CONF_TRANSPORT: probe.transport,
             CONF_PORT: probe.port,
-            CONF_GATEWAY_ADDR: cleaned[CONF_GATEWAY_ADDR],
+            CONF_GATEWAY_ADDR: gateway_addr,
             CONF_UNIT_NAMES: cleaned[CONF_UNIT_NAMES],
         }
 
