@@ -36,6 +36,9 @@ ST_SOME = 0x0F
 ST_ALL = 0xFF
 ONLINE_OK = 0x01
 ONLINE_OFF = 0x02
+POWER_OFF = 0x00
+POWER_ON = 0x01
+POWER_OFFLINE = ONLINE_OFF
 
 _STATUS_RECORD_LEN: dict[int, int] = {
     ST_ONE: 10,
@@ -236,10 +239,17 @@ class UnitStatus:
     room: int
     error: int
     swing: int = 0
+    raw_power: int | None = None
 
     @property
     def addr(self) -> tuple[int, int]:
         return (self.outdoor, self.indoor)
+
+    @property
+    def is_offline(self) -> bool:
+        return self.raw_power is not None and (
+            self.raw_power == ONLINE_OFF or self.raw_power > 0x03
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,13 +305,14 @@ class Frame:
             UnitStatus(
                 outdoor=p[i],
                 indoor=p[i + 1],
-                on=bool(p[i + 2] & 1),
+                on=(p[i + 2] != ONLINE_OFF and p[i + 2] <= 0x03 and bool(p[i + 2] & 1)),
                 target=p[i + 3],
                 mode=p[i + 4],
                 fan=p[i + 5],
                 room=p[i + 6],
                 error=p[i + 7],
                 swing=p[i + 8],
+                raw_power=p[i + 2],
             )
             for i in range(0, len(p) - 9, 10)
         ]

@@ -82,7 +82,7 @@ _ADDR_LINE_RE = re.compile(
 
 def default_unit_name(outdoor: int, indoor: int) -> str:
     """Return the default display name for an unmapped indoor unit."""
-    return f"空调 {outdoor}-{indoor}"
+    return f"AC {outdoor}-{indoor}"
 
 
 def infer_suggested_area(name: str | None) -> str | None:
@@ -92,7 +92,7 @@ def infer_suggested_area(name: str | None) -> str | None:
         "餐厅空调" -> "餐厅"
         "主卧中央空调" -> "主卧"
         "Living Room AC" -> "Living Room"
-        "空调 1-1" -> None
+        "AC 1-1" -> None
     """
     if not name:
         return None

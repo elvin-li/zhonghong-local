@@ -166,7 +166,7 @@ class GatewayConfig:
     gateway_addr: int = DEFAULT_GATEWAY_ADDR
     connect_timeout: float = 5.0
     poll_interval: float = 1.0
-    probe_interval: float = 60.0
+    probe_interval: float = 15.0
     probe_timeout: float = 5.0
     max_probe_failures: int = 3
     ack_timeout: float = 3.0
@@ -385,6 +385,9 @@ class _GatewaySession:
         finally:
             if frame:
                 _discard_ack(self._acks, frame, fut)
+
+    async def query_all(self) -> None:
+        await self._send_frame(P.query_all(self.active_gateway))
 
     async def query_unit(self, outdoor: int, indoor: int) -> None:
         await self._send_frame(P.query_one(self.active_gateway, outdoor, indoor))
@@ -661,9 +664,11 @@ class ZhongHongTcpClient(_GatewaySession):
         self._open = open_connection or asyncio.open_connection
         self._write_lock = asyncio.Lock()
         self._got_frame = asyncio.Event()
+        self._got_status = asyncio.Event()
         self._rx = asyncio.Event()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._last_sync_at: float = 0.0
         self.decoder = P.FrameReader(None)
 
     async def _close_with(self, err: str) -> None:
@@ -707,8 +712,10 @@ class ZhongHongTcpClient(_GatewaySession):
             P.DEFAULT_TCP_GATEWAY_ADDR if cfg.gateway_addr == 0 else cfg.gateway_addr
         )
         self._got_frame.clear()
+        self._got_status.clear()
         self._rx.clear()
         self._last_cmd_ts = None
+        self._last_sync_at = self._clock()
         self.sessions += 1
         self.probe_failures = 0
         self.last_rx = self._clock()
@@ -722,11 +729,16 @@ class ZhongHongTcpClient(_GatewaySession):
         try:
             await self._write(P.query_bus(self.active_gateway))
             with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(min(2.5, cfg.connect_timeout * 0.45)):
+                async with asyncio.timeout(min(2.5, cfg.connect_timeout * 0.40)):
                     await self._got_frame.wait()
             if not reader_task.done():
-                await self._write(P.query_all(self.active_gateway))
-                if not self._got_frame.is_set():
+                if self._got_frame.is_set():
+                    await self._write(P.query_all(self.active_gateway))
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(min(2.5, cfg.connect_timeout * 0.45)):
+                            await self._got_status.wait()
+                else:
+                    await self._write(P.query_all(self.active_gateway))
                     with contextlib.suppress(TimeoutError):
                         async with asyncio.timeout(min(1.5, cfg.connect_timeout * 0.25)):
                             await self._got_frame.wait()
@@ -736,8 +748,14 @@ class ZhongHongTcpClient(_GatewaySession):
                         with contextlib.suppress(TimeoutError):
                             async with asyncio.timeout(min(1.0, cfg.connect_timeout * 0.15)):
                                 await self._got_frame.wait()
-                        if not self._got_frame.is_set() and not reader_task.done():
-                            await self._write(P.query_all(alt))
+                        if not reader_task.done() and not self._got_status.is_set():
+                            gw_target = (
+                                self.active_gateway if self._got_frame.is_set() else alt
+                            )
+                            await self._write(P.query_all(gw_target))
+                            with contextlib.suppress(TimeoutError):
+                                async with asyncio.timeout(min(1.5, cfg.connect_timeout * 0.20)):
+                                    await self._got_status.wait()
 
             probe_task = asyncio.ensure_future(self._probe_loop())
             done, _ = await asyncio.wait(
@@ -777,18 +795,28 @@ class ZhongHongTcpClient(_GatewaySession):
             self._deliver(self.decoder.feed(chunk))
 
     def _deliver(self, frames: list[P.Frame]) -> None:
-        if frames:
-            self._got_frame.set()
+        for frame in frames:
+            if frame.function == P.FN_STATUS:
+                self._got_frame.set()
+                if self.decoder.gateway is None:
+                    self.decoder.gateway = frame.gateway
+                if frame.control in (P.ST_ALL, P.ST_ONE, P.ST_SOME):
+                    self._got_status.set()
+                if frame.control == P.ST_ALL:
+                    self._last_sync_at = self._clock()
+            elif self.decoder.gateway is not None:
+                self._got_frame.set()
         self._emit_frames(frames, update_active_per_frame=True)
 
     async def _probe_loop(self) -> None:
         cfg = self.cfg
         while True:
-            idle = self._clock() - (self.last_rx or 0.0)
-            if idle < cfg.probe_interval:
-                await asyncio.sleep(cfg.probe_interval - idle)
+            since_sync = self._clock() - self._last_sync_at
+            if since_sync < cfg.probe_interval:
+                await asyncio.sleep(cfg.probe_interval - since_sync)
                 continue
             sent = self._clock()
+            self._last_sync_at = sent
             self.probes += 1
             await self._write(P.query_all(self.active_gateway), clear_rx=True)
             try:
@@ -832,8 +860,8 @@ class ProbeResult:
 def _count_discovered_units(frames: list[P.Frame]) -> int:
     addrs: set[tuple[int, int]] = set()
     for frame in frames:
-        addrs.update(p.addr for p in frame.presence())
-        addrs.update(s.addr for s in frame.statuses())
+        addrs.update(p.addr for p in frame.presence() if p.online != P.ONLINE_OFF)
+        addrs.update(s.addr for s in frame.statuses() if not s.is_offline)
     return len(addrs)
 
 

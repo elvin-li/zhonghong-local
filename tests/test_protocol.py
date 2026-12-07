@@ -145,6 +145,7 @@ def test_decode_datagram_uid_and_status() -> None:
         ("Master Bedroom Air Conditioner", "Master Bedroom"),
         ("书房", "书房"),
         ("空调 1-1", None),
+        ("AC 1-1", None),
         ("空调1-2", None),
         ("Indoor Unit 1-3", None),
         ("1-4", None),
@@ -242,3 +243,45 @@ def test_fault_frame_broadcast_echo_and_expect_uid() -> None:
     assert P.is_empty_status_frame(empty_bus) == 2
     assert P.is_empty_status_frame(empty_bus, gateway=1) is None
     assert P.is_empty_status_frame(bytes((2, P.FN_STATUS, P.ST_BUS, 0, 0x00))) is None
+
+
+def test_haif_hi32_capture_banner_and_offline_slot_decoding() -> None:
+    capture = bytes.fromhex(
+        "aa550e10001325240eaff2f44c59c32000f50000000000000000"
+        "0150020400000100010100020100030161"
+        "0150ff04"
+        "0000001a010212000000"
+        "0001001901020f000000"
+        "0002001a040211000000"
+        "0003001a010212000000"
+        "14"
+        "015001010101021a01021200000086"
+    )
+    reader = P.FrameReader(None)
+    frames = reader.feed(capture)
+    assert len(frames) == 3
+
+    presence = frames[0].presence()
+    assert [(p.addr, p.online) for p in presence] == [
+        ((0, 0), P.ONLINE_OK),
+        ((0, 1), P.ONLINE_OK),
+        ((0, 2), P.ONLINE_OK),
+        ((0, 3), P.ONLINE_OK),
+    ]
+
+    all_statuses = frames[1].statuses()
+    assert [s.addr for s in all_statuses] == [(0, 0), (0, 1), (0, 2), (0, 3)]
+    assert all(not s.is_offline for s in all_statuses)
+    assert [(s.on, s.target, s.mode, s.room) for s in all_statuses] == [
+        (False, 26, P.MODE_COOL, 18),
+        (False, 25, P.MODE_COOL, 15),
+        (False, 26, P.MODE_FAN_ONLY, 17),
+        (False, 26, P.MODE_COOL, 18),
+    ]
+
+    empty_slot = frames[2].statuses()
+    assert len(empty_slot) == 1
+    assert empty_slot[0].addr == (1, 1)
+    assert empty_slot[0].raw_power == P.ONLINE_OFF
+    assert empty_slot[0].is_offline is True
+    assert empty_slot[0].on is False

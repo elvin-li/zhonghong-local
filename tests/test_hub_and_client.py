@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 
 import pytest
@@ -366,5 +367,168 @@ async def test_hub_raw_cache_bus_pruning_and_fault_query(hass) -> None:
         assert hub.units[(1, 1)].online is True
         assert hub.units[(1, 2)].online is False
     finally:
+        await hub.async_stop()
+        await fake.stop()
+
+
+async def test_haif_hi32_real_capture_ignores_offline_slot_and_prunes_orphans(hass) -> None:
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong HAIF",
+        entry_id="haif_entry",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_TCP,
+            CONF_PORT: 9999,
+            CONF_GATEWAY_ADDR: 0,
+        },
+    )
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    # Pre-seed legacy default unit 0-0 + untouched kong_diao entity ID + phantom 1-1 device/entity
+    d00 = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{entry.entry_id}_0_0")},
+        name="空调 0-0",
+    )
+    ent_reg.async_get_or_create(
+        "climate",
+        DOMAIN,
+        f"{entry.entry_id}_0_0",
+        config_entry=entry,
+        device_id=d00.id,
+        suggested_object_id="kong_diao_0_0",
+    )
+    ent_reg.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{entry.entry_id}_0_0_fault",
+        config_entry=entry,
+        device_id=d00.id,
+        suggested_object_id="kong_diao_0_0_fault_code",
+    )
+    d11 = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{entry.entry_id}_1_1")},
+        name="空调 1-1",
+    )
+    ent_reg.async_get_or_create(
+        "climate",
+        DOMAIN,
+        f"{entry.entry_id}_1_1",
+        config_entry=entry,
+        device_id=d11.id,
+        suggested_object_id="kong_diao_1_1",
+    )
+
+    hub = ZhongHongHub(hass, entry)
+    hub.migrate_default_entity_ids()
+    assert ent_reg.async_get("climate.ac_0_0") is not None
+    assert ent_reg.async_get("climate.kong_diao_0_0") is None
+    assert ent_reg.async_get("sensor.ac_0_0_fault_code") is not None
+    assert dev_reg.async_get(d00.id).name == "AC 0-0"
+    assert hub.unit_display_name(0, 0) == "AC 0-0"
+
+    capture = bytes.fromhex(
+        "aa550e10001325240eaff2f44c59c32000f50000000000000000"
+        "0150020400000100010100020100030161"
+        "0150ff04"
+        "0000001a010212000000"
+        "0001001901020f000000"
+        "0002001a040211000000"
+        "0003001a010212000000"
+        "14"
+        "015001010101021a01021200000086"
+    )
+    for frame in P.FrameReader(None).feed(capture):
+        hub._on_frame(frame)
+
+    assert sorted(hub.units) == [(0, 0), (0, 1), (0, 2), (0, 3)]
+    assert (1, 1) not in hub.units
+    assert dev_reg.async_get(d11.id) is None
+    assert ent_reg.async_get("climate.kong_diao_1_1") is None
+    assert ent_reg.async_get("climate.ac_1_1") is None
+    assert (hub.units[(0, 0)].on, hub.units[(0, 0)].target_temp, hub.units[(0, 0)].room_temp) == (
+        False,
+        26,
+        18.0,
+    )
+    assert (hub.units[(0, 1)].target_temp, hub.units[(0, 1)].room_temp) == (25, 15.0)
+    assert (hub.units[(0, 2)].mode, hub.units[(0, 2)].room_temp) == (P.MODE_FAN_ONLY, 17.0)
+    assert (hub.units[(0, 3)].target_temp, hub.units[(0, 3)].room_temp) == (26, 18.0)
+
+
+async def test_tcp_write_readback_without_gateway_push(hass) -> None:
+    fake = await FakeTcpGateway(
+        [FakeUnit(0, 0, on=0, target=26, mode=P.MODE_COOL, fan=0x02, room=22)],
+        gw=1,
+        strict_gw=True,
+    ).start()
+    fake.push_on_write = False
+
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong Readback",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_TCP,
+            CONF_PORT: fake.port,
+            CONF_GATEWAY_ADDR: 0,
+        },
+    )
+    hub = ZhongHongHub(hass, entry, confirm_window=0.5, readback_delays=(0.04, 0.12))
+    hub.cfg.ack_timeout = 0.25
+    await hub.async_start(initial_wait=1.0)
+    try:
+        await wait_until(lambda: hub.connected and hub.units[(0, 0)].has_status)
+        before_q1 = len(fake.requests(P.FN_STATUS, P.ST_ONE))
+        await hub.async_write_unit(0, 0, on=True, target_temp=23)
+        await wait_until(lambda: not hub.units[(0, 0)].pending)
+        assert len(fake.requests(P.FN_STATUS, P.ST_ONE)) > before_q1
+        assert hub.units[(0, 0)].on is True
+        assert hub.units[(0, 0)].target_temp == 23
+    finally:
+        await hub.async_stop()
+        await fake.stop()
+
+
+async def test_tcp_periodic_sync_not_starved_by_heartbeats(hass) -> None:
+    fake = await FakeTcpGateway(
+        [FakeUnit(0, 0, on=1, target=24, mode=P.MODE_COOL, fan=0x02, room=24)],
+        gw=1,
+        strict_gw=True,
+    ).start()
+
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong Sync",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_TCP,
+            CONF_PORT: fake.port,
+            CONF_GATEWAY_ADDR: 0,
+        },
+    )
+    hub = ZhongHongHub(hass, entry)
+    hub.cfg.probe_interval = 0.08
+    await hub.async_start(initial_wait=1.0)
+
+    async def _hb_pump() -> None:
+        while True:
+            await fake.push(P.HEARTBEAT_BYTES)
+            await asyncio.sleep(0.02)
+
+    hb_task = asyncio.create_task(_hb_pump())
+    try:
+        await wait_until(lambda: hub.connected and hub.units[(0, 0)].room_temp == 24.0)
+        fake.units[(0, 0)].room = 21
+        await wait_until(lambda: hub.units[(0, 0)].room_temp == 21.0, timeout=1.5)
+    finally:
+        hb_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await hb_task
         await hub.async_stop()
         await fake.stop()

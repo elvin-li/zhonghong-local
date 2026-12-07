@@ -6,11 +6,12 @@ from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass, field
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 
 from ..const import (
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 _LOGGER = logging.getLogger(__name__)
+_LEGACY_KONG_DIAO_RE = re.compile(r"^(climate|sensor)\.kong_diao_(\d+)_(\d+)(.*)$")
 
 
 @dataclass(slots=True)
@@ -113,8 +115,9 @@ class ZhongHongHub:
         hass: HomeAssistant,
         entry: ConfigEntry,
         *,
-        confirm_window: float = 8.0,
+        confirm_window: float = 10.0,
         offline_grace: float = 30.0,
+        readback_delays: tuple[float, ...] = (1.5, 4.5),
         clock: Callable[[], float] = time.monotonic,
         client_override: ZhongHongUdpClient | ZhongHongTcpClient | None = None,
     ) -> None:
@@ -123,6 +126,7 @@ class ZhongHongHub:
         self._clock = clock
         self._confirm_window = confirm_window
         self._offline_grace = offline_grace
+        self._readback_delays = readback_delays
 
         merged: dict[str, Any] = {**entry.data, **entry.options}
         host = str(merged[CONF_HOST]).strip()
@@ -158,8 +162,10 @@ class ZhongHongHub:
         self._stopped = False
         self._last_all_payload: bytes | None = None
         self._pending_addrs: set[tuple[int, int]] = set()
+        self._bus_addrs: set[tuple[int, int]] = set()
         self._last_active_gw: int | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._readback_tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
         self._fault_query_cooldown: float = 0.0
 
         if client_override is not None:
@@ -238,19 +244,84 @@ class ZhongHongHub:
             name=info.get("name"),
         )
 
-    async def async_start(self, *, initial_wait: float = 1.5) -> None:
+    async def async_start(self, *, initial_wait: float | None = None) -> None:
         """Start the background UDP/TCP client and wait briefly for initial unit sync."""
         self._stopped = False
         self.register_gateway_device()
+        self.migrate_default_entity_ids()
         await self.client.start()
-        if initial_wait > 0:
+        wait_s = (
+            (3.0 if self.cfg.transport == TRANSPORT_TCP else 1.5)
+            if initial_wait is None
+            else initial_wait
+        )
+        if wait_s > 0:
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.initial_sync.wait(), timeout=initial_wait)
+                await asyncio.wait_for(self.initial_sync.wait(), timeout=wait_s)
+
+    def _parse_unit_device_addr(self, identifiers: Any) -> tuple[int, int] | None:
+        prefix = f"{self.entry.entry_id}_"
+        for dom, ident in identifiers:
+            if dom != DOMAIN or not ident.startswith(prefix) or ident == self.gateway_id:
+                continue
+            parts = ident[len(prefix) :].split("_")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                return (int(parts[0]), int(parts[1]))
+        return None
+
+    def migrate_default_entity_ids(self) -> None:
+        """Rename untouched ``kong_diao_*`` entities and ``空调 X-Y`` devices to ``AC X-Y``."""
+        dev_reg = dr.async_get(self.hass)
+        ent_reg = er.async_get(self.hass)
+
+        for dev in list(dr.async_entries_for_config_entry(dev_reg, self.entry.entry_id)):
+            addr = self._parse_unit_device_addr(dev.identifiers)
+            if addr is None or addr in self.unit_names or dev.name_by_user is not None:
+                continue
+            out, ind = addr
+            if dev.name == f"空调 {out}-{ind}":
+                dev_reg.async_update_device(dev.id, name=default_unit_name(out, ind))
+
+        for reg_entry in list(er.async_entries_for_config_entry(ent_reg, self.entry.entry_id)):
+            match = _LEGACY_KONG_DIAO_RE.match(reg_entry.entity_id)
+            if not match or reg_entry.name is not None:
+                continue
+            domain, out_s, ind_s, suffix = match.groups()
+            addr = (int(out_s), int(ind_s))
+            if addr in self.unit_names:
+                continue
+            if reg_entry.device_id:
+                dev = dev_reg.async_get(reg_entry.device_id)
+                if dev is not None and dev.name_by_user is not None:
+                    continue
+            new_id = f"{domain}.ac_{addr[0]}_{addr[1]}{suffix}"
+            if ent_reg.async_get(new_id) is None:
+                ent_reg.async_update_entity(reg_entry.entity_id, new_entity_id=new_id)
+
+    def _prune_orphan_registry_devices(self, online_bus_addrs: set[tuple[int, int]]) -> None:
+        """Remove unconfigured orphan devices that are absent from an authoritative ST_BUS reply."""
+        dev_reg = dr.async_get(self.hass)
+        ent_reg = er.async_get(self.hass)
+        for dev in list(dr.async_entries_for_config_entry(dev_reg, self.entry.entry_id)):
+            addr = self._parse_unit_device_addr(dev.identifiers)
+            if (
+                addr is None
+                or addr in online_bus_addrs
+                or addr in self.units
+                or addr in self.unit_names
+            ):
+                continue
+            for ent in er.async_entries_for_device(
+                ent_reg, dev.id, include_disabled_entities=True
+            ):
+                ent_reg.async_remove(ent.entity_id)
+            dev_reg.async_remove_device(dev.id)
 
     async def async_stop(self) -> None:
         """Cleanly shut down timers, background tasks, and socket sessions."""
         self._stopped = True
         self._cancel_offline_timer()
+        self._readback_tasks.clear()
         tasks = list(self._bg_tasks)
         self._bg_tasks.clear()
         for task in tasks:
@@ -270,6 +341,7 @@ class ZhongHongHub:
             try:
                 await self.client.stop()
             finally:
+                self._readback_tasks.clear()
                 self._pending_addrs.clear()
                 self._last_all_payload = None
 
@@ -321,6 +393,55 @@ class ZhongHongHub:
         self.units[addr] = unit
         return unit, True
 
+    def _cancel_readback(self, addr: tuple[int, int]) -> None:
+        task = self._readback_tasks.pop(addr, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_readback(self, addr: tuple[int, int]) -> None:
+        if self._stopped or not self._readback_delays:
+            return
+        self._cancel_readback(addr)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._async_readback_unit(addr))
+        self._readback_tasks[addr] = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _async_readback_unit(self, addr: tuple[int, int]) -> None:
+        current = asyncio.current_task()
+        try:
+            elapsed = 0.0
+            for idx, delay in enumerate(self._readback_delays):
+                wait = max(0.0, delay - elapsed)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                elapsed = delay
+                unit = self.units.get(addr)
+                if self._stopped or not self.client.connected or unit is None or not unit.pending:
+                    return
+                with contextlib.suppress(TimeoutError, ConnectionError, OSError):
+                    await self.client.query_unit(*addr)
+                if idx == len(self._readback_delays) - 1:
+                    gap = min(0.15, max(0.02, delay * 0.2))
+                    await asyncio.sleep(gap)
+                    unit = self.units.get(addr)
+                    if (
+                        self._stopped
+                        or not self.client.connected
+                        or unit is None
+                        or not unit.pending
+                    ):
+                        return
+                    with contextlib.suppress(TimeoutError, ConnectionError, OSError):
+                        await self.client.query_all()
+        finally:
+            if self._readback_tasks.get(addr) is current:
+                self._readback_tasks.pop(addr, None)
+
     def _schedule_fault_query(self) -> None:
         if self._stopped or not self.client.connected:
             return
@@ -362,11 +483,14 @@ class ZhongHongHub:
         if frame.control == P.ST_BUS:
             self._last_all_payload = None
             seen_addrs: set[tuple[int, int]] = set()
+            online_addrs: set[tuple[int, int]] = set()
             for i in range(0, len(p) - 2, 3):
                 addr = (p[i], p[i + 1])
                 online_byte = p[i + 2]
                 seen_addrs.add(addr)
                 online = online_byte != P.ONLINE_OFF
+                if online:
+                    online_addrs.add(addr)
                 unit = self.units.get(addr)
                 if unit is None:
                     if online_byte == P.ONLINE_OK:
@@ -383,6 +507,7 @@ class ZhongHongHub:
                         self._notify_state(addr)
 
             if seen_addrs:
+                self._bus_addrs = set(online_addrs)
                 for addr, unit in self.units.items():
                     if addr not in seen_addrs:
                         unit.bus_online = False
@@ -390,7 +515,9 @@ class ZhongHongHub:
                             unit.online = False
                             unit.raw_status = None
                             self._notify_state(addr)
-                self.initial_sync.set()
+                self._prune_orphan_registry_devices(online_addrs)
+                if not any(u.online for u in self.units.values()):
+                    self.initial_sync.set()
 
         elif frame.control == P.ST_FAULT:
             self._last_all_payload = None
@@ -405,8 +532,26 @@ class ZhongHongHub:
             need_fault_query = False
             for i in range(0, len(p) - 9, 10):
                 addr = (p[i], p[i + 1])
+                raw_power = p[i + 2]
                 rec = p[i : i + 9]
                 unit = self.units.get(addr)
+                if raw_power == P.ONLINE_OFF or raw_power > 0x03:
+                    if unit is not None and not unit.pending and unit.online:
+                        unit.online = False
+                        unit.raw_status = None
+                        self._notify_state(addr)
+                    continue
+                if (
+                    unit is None
+                    and addr not in self._bus_addrs
+                    and addr not in self.unit_names
+                    and not (
+                        P.TEMP_MIN <= p[i + 3] <= P.TEMP_MAX
+                        and p[i + 4] in P.MODES
+                        and p[i + 5] in P.FANS
+                    )
+                ):
+                    continue
                 if (
                     unit is not None
                     and unit.online
@@ -418,13 +563,14 @@ class ZhongHongHub:
                 st = P.UnitStatus(
                     outdoor=p[i],
                     indoor=p[i + 1],
-                    on=bool(p[i + 2] & 1),
+                    on=bool(raw_power & 1),
                     target=p[i + 3],
                     mode=p[i + 4],
                     fan=p[i + 5],
                     room=p[i + 6],
                     error=p[i + 7],
                     swing=p[i + 8],
+                    raw_power=raw_power,
                 )
                 if unit is None:
                     unit, created = self._ensure_unit(*addr)
@@ -512,9 +658,11 @@ class ZhongHongHub:
             if reported == optimistic_raw or now >= deadline:
                 del unit.pending[fn]
 
-        if not unit.pending and unit.expire_timer is not None:
-            unit.expire_timer.cancel()
-            unit.expire_timer = None
+        if not unit.pending:
+            if unit.expire_timer is not None:
+                unit.expire_timer.cancel()
+                unit.expire_timer = None
+            self._cancel_readback(unit.addr)
 
         return before != self._unit_snapshot(unit)
 
@@ -541,6 +689,7 @@ class ZhongHongHub:
         self._last_all_payload = None
         if not unit.pending:
             self._pending_addrs.discard(unit.addr)
+            self._cancel_readback(unit.addr)
         if expired_any:
             self._notify_state(unit.addr)
         self._arm_pending_timer(unit)
@@ -676,3 +825,4 @@ class ZhongHongHub:
             self._on_rtt(rtt)
 
         self._arm_pending_timer(unit)
+        self._schedule_readback(addr)

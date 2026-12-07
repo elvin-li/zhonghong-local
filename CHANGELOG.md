@@ -2,6 +2,13 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.6] - 2026-12-07
+
+### Fixed
+- **Ignore `HAIF-Hi32` Empty-Slot (`0x02`) Scans & Prune Orphan Devices**: Treat power/online byte `0x02` (`ONLINE_OFF`) in `ST_ONE` / `ST_ALL` / `ST_SOME` frames as offline instead of spawning phantom indoor unit entities, lock `FrameReader` onto the discovered status gateway address to avoid binary banner collisions, and remove stale unconfigured phantom devices/entities when an authoritative `0x50/0x02` bus list arrives.
+- **TCP Status Sync & Post-Command Readback**: Decouple TCP periodic `query_all` refreshes (`15 s` interval) from `last_rx` so gateway heartbeats and background `ST_ONE` scans no longer starve status updates; wait for the `ST_BUS` response before sending and awaiting `ST_ALL` on session startup; and schedule `+1.5 s` / `+4.5 s` post-write readback queries so units whose gateways omit automatic pushes after TCP writes update promptly instead of reverting.
+- **Clean Default Entity IDs & Legacy Migration**: Change default unmapped unit naming from `空调 X-Y` (which `slugify` converted to `kong_diao_x_y`) to `AC X-Y` (`climate.ac_x_y`), and automatically migrate untouched `kong_diao_*` entity IDs and default device names on startup.
+
 ## [0.1.5] - 2026-12-07
 
 ### Fixed

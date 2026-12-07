@@ -137,7 +137,7 @@ async def test_climate_modes_7_fan_speeds_suggested_area_and_live_discovery(hass
             lambda: len(hass.config_entries.entities[(entry.entry_id, "climate")]) == 3
         )
         ac_new = hass.config_entries.entities[(entry.entry_id, "climate")][-1]
-        assert ac_new.device_info["name"] == "空调 1-5"
+        assert ac_new.device_info["name"] == "AC 1-5"
         assert "suggested_area" not in ac_new.device_info
 
         assert await hass.config_entries.async_unload(entry.entry_id)
