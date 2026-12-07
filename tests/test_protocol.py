@@ -229,3 +229,16 @@ def test_fault_frame_broadcast_echo_and_expect_uid() -> None:
     assert P.decode_datagram(uid_bytes, 0, expect_uid=True)[1] == uid_bytes.hex().upper()
     f_no, u_no, drop_no = P.decode_datagram(uid_bytes, 0, expect_uid=False)
     assert f_no == [] and u_no is None and drop_no == 16
+
+    # Heartbeat followed immediately by a valid frame must not stall FrameReader
+    reader_hb = P.FrameReader(None)
+    power_cmd = P.command(1, P.FN_POWER, 1, 1, 1)
+    hb_frames = reader_hb.feed(P.HEARTBEAT_BYTES + power_cmd)
+    assert [f.raw for f in hb_frames] == [power_cmd]
+    assert reader_hb.heartbeats == 1 and reader_hb.dropped == 0 and reader_hb.pending == 0
+
+    # 5-byte empty status reply (count == 0) is recognized for probe validation without altering FrameReader
+    empty_bus = bytes((2, P.FN_STATUS, P.ST_BUS, 0, (2 + P.FN_STATUS + P.ST_BUS) & 0xFF))
+    assert P.is_empty_status_frame(empty_bus) == 2
+    assert P.is_empty_status_frame(empty_bus, gateway=1) is None
+    assert P.is_empty_status_frame(bytes((2, P.FN_STATUS, P.ST_BUS, 0, 0x00))) is None

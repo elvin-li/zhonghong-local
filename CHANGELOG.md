@@ -2,6 +2,12 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.5] - 2026-12-07
+
+### Fixed
+- **Single-Frame RS485 Pacing on TCP `:9999` (`HAIF-Hi32` Compatibility)**: Send single 7-byte `query_bus` and `query_all` frames sequentially with dedicated RS485 response windows during ConfigFlow probing (`8 s` TCP scan budget, probing gateways `1`, `0`, and `2`, plus single-slot EOF reconnect retry) and runtime TCP session startup, preventing concatenated 14-byte TCP bursts and early `0.4 s` timeouts on 9600-baud RS485 bridges.
+- **5-Byte Empty Status & Heartbeat Stream Disambiguation**: Accept valid checksum-verified 5-byte `0x50` status replies with `count == 0` during TCP probing, resolve `0x12 0x34` heartbeats followed directly by a valid frame in `FrameReader`, persist auto-detected non-default gateway addresses (`gw=2`) from ConfigFlow, and raise default `probe_timeout` to `5.0 s`.
+
 ## [0.1.4] - 2026-12-07
 
 ### Added
