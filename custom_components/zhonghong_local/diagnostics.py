@@ -57,30 +57,31 @@ async def async_get_config_entry_diagnostics(
         for addr in sorted(hub.units):
             unit = hub.units[addr]
             name = hub.unit_display_name(*addr)
-            units_out.append(
-                {
-                    "address": unit.address_str,
-                    "name": name,
-                    "suggested_area": infer_suggested_area(name),
-                    "online": unit.online,
-                    "has_status": unit.has_status,
-                    "on": unit.effective_on,
-                    "hvac_mode": (
-                        P.MODES.get(unit.effective_mode)
-                        if unit.effective_mode is not None
-                        else None
-                    ),
-                    "fan_mode": (
-                        RAW_TO_FAN_MODE.get(unit.effective_fan)
-                        if unit.effective_fan is not None
-                        else None
-                    ),
-                    "target_temp": unit.effective_target_temp,
-                    "room_temp": unit.room_temp,
-                    "fault_code": unit.error_code,
-                    "pending_writes": len(unit.pending),
-                }
-            )
+            unit_dict: dict[str, Any] = {
+                "address": unit.address_str,
+                "name": name,
+                "suggested_area": infer_suggested_area(name),
+                "online": unit.online,
+                "has_status": unit.has_status,
+                "on": unit.effective_on,
+                "hvac_mode": (
+                    P.MODES.get(unit.effective_mode)
+                    if unit.effective_mode is not None
+                    else None
+                ),
+                "fan_mode": (
+                    RAW_TO_FAN_MODE.get(unit.effective_fan)
+                    if unit.effective_fan is not None
+                    else None
+                ),
+                "target_temp": unit.effective_target_temp,
+                "room_temp": unit.room_temp,
+                "fault_code": unit.error_code,
+                "pending_writes": len(unit.pending),
+            }
+            if unit.fault_text:
+                unit_dict["manufacturer_fault_code"] = unit.fault_text
+            units_out.append(unit_dict)
         payload["units_count"] = len(units_out)
         payload["units"] = units_out
 

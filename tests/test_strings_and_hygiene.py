@@ -74,7 +74,15 @@ def test_repository_privacy_and_path_hygiene() -> None:
         "Photo" + "Vault",
         "ai-" + "offload",
     )
-    skip_dirs = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", ".venv"}
+    skip_dirs = {
+        ".git",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".hypothesis",
+        "dist",
+        ".venv",
+    }
     binary_Exts = {".png", ".zip", ".pyc"}
 
     offenders: list[tuple[str, str]] = []

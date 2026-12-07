@@ -59,8 +59,11 @@ class UnitState:
     room_temp: float | None = None
     error_code: int = 0
     swing: int = 0
+    fault_text: str | None = None
     online: bool = True
+    bus_online: bool | None = None
     has_status: bool = False
+    raw_status: bytes | None = None
     pending: dict[int, tuple[int, float]] = field(default_factory=dict)
     expire_timer: asyncio.TimerHandle | None = None
 
@@ -95,6 +98,11 @@ class UnitState:
     def effective_fan(self) -> int | None:
         raw = self._pending_raw(P.FN_FAN)
         return raw if raw is not None else self.fan
+
+    @property
+    def effective_swing(self) -> int:
+        raw = self._pending_raw(P.FN_SWING)
+        return raw if raw is not None else self.swing
 
 
 class ZhongHongHub:
@@ -148,6 +156,11 @@ class ZhongHongHub:
         self._state_listeners: dict[tuple[int, int] | None, list[Callable[[], None]]] = {}
         self._offline_timer: asyncio.TimerHandle | None = None
         self._stopped = False
+        self._last_all_payload: bytes | None = None
+        self._pending_addrs: set[tuple[int, int]] = set()
+        self._last_active_gw: int | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._fault_query_cooldown: float = 0.0
 
         if client_override is not None:
             self.client: ZhongHongUdpClient | ZhongHongTcpClient = client_override
@@ -235,15 +248,30 @@ class ZhongHongHub:
                 await asyncio.wait_for(self.initial_sync.wait(), timeout=initial_wait)
 
     async def async_stop(self) -> None:
-        """Cleanly shut down timers and socket sessions."""
+        """Cleanly shut down timers, background tasks, and socket sessions."""
         self._stopped = True
         self._cancel_offline_timer()
+        tasks = list(self._bg_tasks)
+        self._bg_tasks.clear()
+        for task in tasks:
+            task.cancel()
         for unit in self.units.values():
             if unit.expire_timer is not None:
                 unit.expire_timer.cancel()
                 unit.expire_timer = None
             unit.pending.clear()
-        await self.client.stop()
+            unit.raw_status = None
+        self._pending_addrs.clear()
+        self._last_all_payload = None
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            try:
+                await self.client.stop()
+            finally:
+                self._pending_addrs.clear()
+                self._last_all_payload = None
 
     # -------------------------------------------------------------- subscriptions
 
@@ -293,38 +321,148 @@ class ZhongHongHub:
         self.units[addr] = unit
         return unit, True
 
+    def _schedule_fault_query(self) -> None:
+        if self._stopped or not self.client.connected:
+            return
+        now = self._clock()
+        if now < self._fault_query_cooldown:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._fault_query_cooldown = now + 5.0
+        task = loop.create_task(self._async_query_faults())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _async_query_faults(self) -> None:
+        with contextlib.suppress(TimeoutError, ConnectionError, OSError):
+            await self.client.query_faults()
+
     def _on_frame(self, frame: P.Frame) -> None:
+        if frame.function != P.FN_STATUS:
+            return
+
+        gw_changed = self.client.active_gateway != self._last_active_gw
+        if (
+            frame.control == P.ST_ALL
+            and not self._pending_addrs
+            and frame.payload == self._last_all_payload
+            and self.initial_sync.is_set()
+        ):
+            if gw_changed:
+                self._last_active_gw = self.client.active_gateway
+                self._notify_state(None)
+            return
+
         new_addrs: list[tuple[int, int]] = []
-        presence = frame.presence()
-        statuses = frame.statuses()
+        p = frame.payload
 
-        for pres in presence:
-            unit = self.units.get(pres.addr)
-            if unit is None and pres.online == P.ONLINE_OK:
-                unit, created = self._ensure_unit(*pres.addr)
+        if frame.control == P.ST_BUS:
+            self._last_all_payload = None
+            seen_addrs: set[tuple[int, int]] = set()
+            for i in range(0, len(p) - 2, 3):
+                addr = (p[i], p[i + 1])
+                online_byte = p[i + 2]
+                seen_addrs.add(addr)
+                online = online_byte != P.ONLINE_OFF
+                unit = self.units.get(addr)
+                if unit is None:
+                    if online_byte == P.ONLINE_OK:
+                        unit, created = self._ensure_unit(*addr)
+                        unit.bus_online = True
+                        unit.online = True
+                        if created:
+                            new_addrs.append(addr)
+                else:
+                    unit.bus_online = online
+                    if unit.online != online:
+                        unit.online = online
+                        unit.raw_status = None
+                        self._notify_state(addr)
+
+            if seen_addrs:
+                for addr, unit in self.units.items():
+                    if addr not in seen_addrs:
+                        unit.bus_online = False
+                        if unit.online:
+                            unit.online = False
+                            unit.raw_status = None
+                            self._notify_state(addr)
+                self.initial_sync.set()
+
+        elif frame.control == P.ST_FAULT:
+            self._last_all_payload = None
+            for fault in frame.faults():
+                unit = self.units.get(fault.addr)
+                new_txt = fault.code or None
+                if unit is not None and unit.fault_text != new_txt:
+                    unit.fault_text = new_txt
+                    self._notify_state(fault.addr)
+
+        elif frame.control in (P.ST_ONE, P.ST_SOME, P.ST_ALL):
+            need_fault_query = False
+            for i in range(0, len(p) - 9, 10):
+                addr = (p[i], p[i + 1])
+                rec = p[i : i + 9]
+                unit = self.units.get(addr)
+                if (
+                    unit is not None
+                    and unit.online
+                    and not unit.pending
+                    and unit.raw_status == rec
+                ):
+                    continue
+
+                st = P.UnitStatus(
+                    outdoor=p[i],
+                    indoor=p[i + 1],
+                    on=bool(p[i + 2] & 1),
+                    target=p[i + 3],
+                    mode=p[i + 4],
+                    fan=p[i + 5],
+                    room=p[i + 6],
+                    error=p[i + 7],
+                    swing=p[i + 8],
+                )
+                if unit is None:
+                    unit, created = self._ensure_unit(*addr)
+                else:
+                    created = False
+
+                prev_err = unit.error_code
+                changed = self._apply_unit_status(unit, st)
+                if not unit.pending:
+                    self._pending_addrs.discard(addr)
+                    if unit.online:
+                        unit.raw_status = rec
+                if unit.error_code == 0:
+                    if unit.fault_text is not None:
+                        unit.fault_text = None
+                        changed = True
+                elif prev_err != unit.error_code and unit.fault_text is None:
+                    need_fault_query = True
+
                 if created:
-                    new_addrs.append(pres.addr)
-            if unit is not None:
-                online = pres.online != P.ONLINE_OFF
-                if unit.online != online:
-                    unit.online = online
-                    self._notify_state(pres.addr)
+                    new_addrs.append(addr)
+                elif changed:
+                    self._notify_state(addr)
 
-        for st in statuses:
-            unit, created = self._ensure_unit(*st.addr)
-            if created:
-                new_addrs.append(st.addr)
-            changed = self._apply_unit_status(unit, st)
-            if changed and not created:
-                self._notify_state(st.addr)
+            if need_fault_query:
+                self._schedule_fault_query()
+            self._last_all_payload = (
+                p if frame.control == P.ST_ALL and not self._pending_addrs else None
+            )
+            self.initial_sync.set()
 
         for addr in new_addrs:
             self._notify_new_unit(addr)
             self._notify_state(addr)
 
-        if statuses or presence:
-            self.initial_sync.set()
-        self._notify_state(None)
+        if gw_changed:
+            self._last_active_gw = self.client.active_gateway
+            self._notify_state(None)
 
     @staticmethod
     def _unit_snapshot(unit: UnitState) -> tuple[Any, ...]:
@@ -335,8 +473,10 @@ class ZhongHongHub:
             unit.effective_target_temp,
             unit.effective_mode,
             unit.effective_fan,
+            unit.effective_swing,
             unit.room_temp,
             unit.error_code,
+            unit.fault_text,
         )
 
     def _apply_unit_status(self, unit: UnitState, st: P.UnitStatus) -> bool:
@@ -365,6 +505,7 @@ class ZhongHongHub:
             P.FN_TARGET: unit.target_temp,
             P.FN_MODE: unit.mode,
             P.FN_FAN: unit.fan,
+            P.FN_SWING: unit.swing,
         }
         for fn, (optimistic_raw, deadline) in list(unit.pending.items()):
             reported = reported_by_fn.get(fn)
@@ -396,6 +537,10 @@ class ZhongHongHub:
             if now >= deadline:
                 del unit.pending[fn]
                 expired_any = True
+        unit.raw_status = None
+        self._last_all_payload = None
+        if not unit.pending:
+            self._pending_addrs.discard(unit.addr)
         if expired_any:
             self._notify_state(unit.addr)
         self._arm_pending_timer(unit)
@@ -410,6 +555,7 @@ class ZhongHongHub:
             return
         if self._stopped:
             return
+        self._last_all_payload = None
         self.last_error = error or "disconnected"
         self._notify_state(None)
         if self._offline_timer is None and any(u.online for u in self.units.values()):
@@ -426,9 +572,11 @@ class ZhongHongHub:
         self._offline_timer = None
         if self.client.connected:
             return
+        self._last_all_payload = None
         for addr, unit in self.units.items():
             if unit.online:
                 unit.online = False
+                unit.raw_status = None
                 self._notify_state(addr)
         self._notify_state(None)
 
@@ -444,6 +592,8 @@ class ZhongHongHub:
             self.rtt_ewma_ms = ms
         else:
             self.rtt_ewma_ms = 0.7 * self.rtt_ewma_ms + 0.3 * ms
+        if self.client.connected and self.last_error:
+            self.last_error = ""
         self._notify_state(None)
 
     # -------------------------------------------------------------- optimistic writes
@@ -457,6 +607,7 @@ class ZhongHongHub:
         mode: int | None = None,
         target_temp: float | int | None = None,
         fan: int | None = None,
+        swing: int | None = None,
     ) -> None:
         """Apply optimistic state, send paced commands, and verify gateway echo."""
         addr = (outdoor, indoor)
@@ -480,6 +631,10 @@ class ZhongHongHub:
             if fan not in P.FANS:
                 raise HomeAssistantError(f"Unsupported fan speed byte: 0x{fan:02x}")
             commands.append((P.FN_FAN, fan))
+        if swing is not None:
+            if isinstance(swing, bool) or not 0 <= swing <= 0xFF:
+                raise HomeAssistantError(f"Unsupported swing byte: {swing!r}")
+            commands.append((P.FN_SWING, swing))
 
         if not commands:
             return
@@ -487,21 +642,37 @@ class ZhongHongHub:
         deadline = self._clock() + self._confirm_window
         for fn, raw_val in commands:
             unit.pending[fn] = (raw_val, deadline)
+        unit.raw_status = None
+        self._last_all_payload = None
+        self._pending_addrs.add(addr)
         self._notify_state(addr)
 
         for idx, (fn, raw_val) in enumerate(commands):
             try:
                 rtt = await self.client.send_command(fn, raw_val, outdoor, indoor)
             except (TimeoutError, ConnectionError, OSError) as exc:
-                # Revert unconfirmed commands so UI never stays stuck on a failed write
+                # Revert unconfirmed commands so UI stays synced on a failed write
                 for rev_fn, _ in commands[idx:]:
                     unit.pending.pop(rev_fn, None)
+                if unit.pending:
+                    self._arm_pending_timer(unit)
+                else:
+                    self._pending_addrs.discard(addr)
                 self._notify_state(addr)
                 self.last_error = str(exc) or type(exc).__name__
                 self._notify_state(None)
                 raise HomeAssistantError(
                     f"Failed to control indoor unit {outdoor}-{indoor}: {exc}"
                 ) from exc
+            except BaseException:
+                for rev_fn, _ in commands[idx:]:
+                    unit.pending.pop(rev_fn, None)
+                if unit.pending:
+                    self._arm_pending_timer(unit)
+                else:
+                    self._pending_addrs.discard(addr)
+                self._notify_state(addr)
+                raise
             self._on_rtt(rtt)
 
         self._arm_pending_timer(unit)

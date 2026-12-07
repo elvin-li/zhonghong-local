@@ -1,6 +1,6 @@
 [project]
 name = "zhonghong-local"
-version = "0.1.3"
+version = "0.1.4"
 description = "Zero-dependency <1ms local UDP/TCP Home Assistant integration for ZhongHong (中弘/中宏) VRF central air conditioning"
 readme = "README.md"
 requires-python = ">=3.12"

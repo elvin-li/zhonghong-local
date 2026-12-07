@@ -62,12 +62,15 @@ class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         unit = self._unit
         code = unit.error_code if unit is not None else 0
-        return {
+        attrs: dict[str, Any] = {
             "fault_code": code,
             "fault_hex": f"0x{code:02X}",
             "has_fault": code != 0,
             "unit_address": f"{self._outdoor}-{self._indoor}",
         }
+        if unit is not None and unit.fault_text:
+            attrs["manufacturer_fault_code"] = unit.fault_text
+        return attrs
 
 
 class ZhongHongGatewayRttSensor(SensorEntity):
@@ -86,6 +89,11 @@ class ZhongHongGatewayRttSensor(SensorEntity):
         self._hub = hub
         self._attr_unique_id = f"{hub.entry.entry_id}_rtt"
         self._attr_device_info = hub.gateway_device_info()
+        self._last_written_rtt: float | None = None
+        self._last_written_ts: float | None = None
+        self._last_written_connected: bool | None = None
+        self._last_written_gw: int | None = None
+        self._last_written_sessions: int | None = None
 
     @property
     def available(self) -> bool:
@@ -117,4 +125,31 @@ class ZhongHongGatewayRttSensor(SensorEntity):
 
     @callback
     def _handle_hub_update(self) -> None:
+        now = self._hub._clock()
+        cur = None if self._hub.rtt_ms is None else round(self._hub.rtt_ms, 2)
+        connected = self._hub.connected
+        gw = self._hub.client.active_gateway
+        sessions = self._hub.client.sessions
+
+        should_write = (
+            self._last_written_connected != connected
+            or self._last_written_gw != gw
+            or self._last_written_sessions != sessions
+            or (cur is None) != (self._last_written_rtt is None)
+            or (
+                cur is not None
+                and self._last_written_rtt is not None
+                and abs(cur - self._last_written_rtt) >= 0.5
+            )
+            or self._last_written_ts is None
+            or (now - self._last_written_ts) >= 15.0
+        )
+        if not should_write:
+            return
+
+        self._last_written_rtt = cur
+        self._last_written_ts = now
+        self._last_written_connected = connected
+        self._last_written_gw = gw
+        self._last_written_sessions = sessions
         self.async_write_ha_state()

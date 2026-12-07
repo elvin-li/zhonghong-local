@@ -217,6 +217,8 @@ async def test_options_flow_updates_and_reloads_entry(hass) -> None:
 
         opt_flow = ZhongHongLocalConfigFlow.async_get_options_flow(entry)
         opt_flow.hass = hass
+        opt_flow.handler = entry.entry_id
+        assert opt_flow.config_entry is entry
         form = await opt_flow.async_step_init(None)
         assert form["type"] == "form"
 

@@ -2,6 +2,22 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.4] - 2026-12-07
+
+### Added
+- **V2.37 `0x50/0x04` OEM ASCII Fault Decoding**: Added `ST_FAULT` / `UnitFault` (`Frame.faults()`) and `client.query_faults()`, auto-querying OEM fault strings on non-zero unit errors and exposing `manufacturer_fault_code` in the fault sensor attributes and diagnostics.
+- **Multi-Unit Broadcast Echoes & Swing Write**: Supported 7-byte multi-unit broadcast control echoes (`FF FF`) and optional `swing` (`0x35`) writes in `ZhongHongHub.async_write_unit()`.
+- **Property-Based Fuzz Suite**: Added deterministic `Hypothesis` fuzz coverage in `tests/test_fuzz.py` and wired `hypothesis` into CI (`tests.yml` and `release.yml`).
+
+### Changed
+- **Protocol & Codec Hot-Path Optimization**: Added per-gateway query caches (`query_all`, `query_bus`, `query_faults`), static `query_gateway_id()`, single-allocation integer fast paths for `query_one`/`command`, zero-`FrameReader` UDP single-frame decoding with `expect_uid` gating, and `gw=0x12` vs `0x12 0x34` heartbeat disambiguation.
+- **Decoupled Async Transport & Zero-Task UDP Poll Loop**: Split command pacing (`_cmd_lock`) from TCP/UDP reads and probes (`_write_lock` / synchronous `_sendto`), added FIFO ACK queues for concurrent identical writes, replaced per-poll `asyncio.ensure_future` tasks with single-Future waiters, and added multi-round cold-ARP handshakes plus periodic `query_bus` discovery every 30 UDP polls.
+- **Hub Short-Circuit Caching & Telemetry Throttling**: Added two-level `ST_ALL` / per-unit raw byte short-circuiting (`ZhongHongHub._on_frame`) and `ZhongHongGatewayRttSensor` state-write throttling for sub-`0.5 ms` steady jitter.
+
+### Fixed
+- **Home Assistant `2026.9+` Native `OptionsFlow`**: Switched `ZhongHongLocalConfigFlow.async_get_options_flow` to a zero-argument `ZhongHongLocalOptionsFlow()` avoiding `ValueError` on `self.config_entry` initialization.
+- **Direct Task Cancellation Cleanup**: Ensured `_GatewaySession._run()` closes its underlying UDP/TCP transport cleanly on `CancelledError`.
+
 ## [0.1.3] - 2026-12-06
 
 ### Changed

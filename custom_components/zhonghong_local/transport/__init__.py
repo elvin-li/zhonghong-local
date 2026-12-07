@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from . import protocol
+from .protocol import UnitFault
 from .client import (
     CannotConnectError,
     GatewayConfig,
@@ -18,6 +19,7 @@ __all__ = [
     "GatewayConfig",
     "InvalidHostError",
     "ProbeResult",
+    "UnitFault",
     "ZhongHongTcpClient",
     "ZhongHongUdpClient",
     "async_probe_gateway",

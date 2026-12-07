@@ -153,7 +153,7 @@ class ZhongHongLocalConfigFlow(_ZhongHongFlowMixin, ConfigFlow, domain=DOMAIN):
     @staticmethod
     def async_get_options_flow(config_entry: ConfigEntry) -> ZhongHongLocalOptionsFlow:
         """Create the options flow handler."""
-        return ZhongHongLocalOptionsFlow(config_entry)
+        return ZhongHongLocalOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -183,14 +183,14 @@ class ZhongHongLocalConfigFlow(_ZhongHongFlowMixin, ConfigFlow, domain=DOMAIN):
 class ZhongHongLocalOptionsFlow(_ZhongHongFlowMixin, OptionsFlow):
     """Handle runtime options updates for ZhongHong Local VRF."""
 
-    def __init__(self, entry: ConfigEntry | None = None) -> None:
-        self._entry = entry
-
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage gateway connection settings and indoor unit room names."""
-        entry = getattr(self, "config_entry", None) or self._entry
+        try:
+            entry: ConfigEntry | None = self.config_entry
+        except (AttributeError, ValueError):
+            entry = None
         current: dict[str, Any] = {**entry.data, **entry.options} if entry is not None else {}
 
         if user_input is None:

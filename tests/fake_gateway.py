@@ -19,6 +19,7 @@ class FakeUnit:
     error: int = 0
     swing: int = 0
     online: int = P.ONLINE_OK
+    fault_text: str = ""
 
     def record(self) -> bytes:
         return bytes((
@@ -49,6 +50,14 @@ def bus_frame(gw: int, units: list[FakeUnit]) -> bytes:
         len(units),
         b"".join(bytes((u.outdoor, u.indoor, u.online)) for u in units),
     )
+
+
+def fault_frame(gw: int, units: list[FakeUnit]) -> bytes:
+    payload = b"".join(
+        bytes((u.outdoor, u.indoor)) + u.fault_text.encode("ascii", errors="replace")[:8].ljust(8, b"\x00")
+        for u in units
+    )
+    return P.build(gw, P.FN_STATUS, P.ST_FAULT, len(units), payload)
 
 
 class FakeTcpGateway:
@@ -146,6 +155,8 @@ class FakeTcpGateway:
         if fn == P.FN_STATUS:
             if ctl == P.ST_BUS and self.answer_bus and self.answer_queries:
                 writer.write(bus_frame(reply_gw, units))
+            elif ctl == P.ST_FAULT and self.answer_queries:
+                writer.write(fault_frame(reply_gw, units))
             elif ctl == P.ST_ALL and self.answer_queries:
                 writer.write(status_frame(reply_gw, P.ST_ALL, units))
             elif ctl == P.ST_ONE and self.answer_queries:
@@ -262,6 +273,8 @@ class FakeUdpGateway:
         if fn == P.FN_STATUS:
             if ctl == P.ST_BUS and self.answer_bus and self.answer_queries:
                 tr.sendto(bus_frame(self.gw, units), addr)
+            elif ctl == P.ST_FAULT and self.answer_queries:
+                tr.sendto(fault_frame(self.gw, units), addr)
             elif ctl == P.ST_ALL and self.answer_queries:
                 tr.sendto(status_frame(self.gw, P.ST_ALL, units), addr)
             elif ctl == P.ST_ONE and self.answer_queries:

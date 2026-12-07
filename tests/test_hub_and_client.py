@@ -282,3 +282,89 @@ async def test_signed_int8_room_temp_and_fault_sentinels(hass) -> None:
     for sentinel in (0xD7, 0x80, 0x65, 0x7F):
         _push_room(sentinel)
         assert hub.units[(1, 1)].room_temp == 100.0
+
+
+async def test_concurrent_identical_commands_and_nonblocking_probe(hass) -> None:
+    fake = await FakeUdpGateway([FakeUnit(1, 1)], gw=0).start()
+    cfg = GatewayConfig(
+        host="127.0.0.1",
+        transport=TRANSPORT_UDP,
+        port=fake.port,
+        gateway_addr=0,
+        min_command_gap=0.15,
+        ack_timeout=1.0,
+    )
+    client = ZhongHongUdpClient(cfg, on_frame=lambda _f: None)
+    await client.start()
+    try:
+        await wait_until(lambda: client.connected)
+        # Concurrent identical writes both resolve via FIFO ACK queue
+        rtts = await asyncio.gather(
+            client.send_command(P.FN_TARGET, 23, 1, 1),
+            client.send_command(P.FN_TARGET, 23, 1, 1),
+        )
+        assert len(rtts) == 2 and all(r >= 0.0 for r in rtts)
+        assert len(fake.requests(P.FN_TARGET)) == 2
+
+        # Read queries must not block behind min_command_gap command pacing
+        paced_write = asyncio.create_task(client.send_command(P.FN_TARGET, 24, 1, 1))
+        t_q = time.monotonic()
+        await client.query_unit(1, 1)
+        await client.query_faults()
+        assert time.monotonic() - t_q < 0.1
+        await paced_write
+
+        # Direct task cancel cleanly shuts down socket transport
+        task = client._task
+        assert task is not None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client._transport is None
+    finally:
+        await client.stop()
+        await fake.stop()
+
+
+async def test_hub_raw_cache_bus_pruning_and_fault_query(hass) -> None:
+    u1 = FakeUnit(1, 1, on=1, target=24, error=0, fault_text="")
+    u2 = FakeUnit(1, 2, on=0, target=25, error=12, fault_text="P04")
+    fake = await FakeUdpGateway([u1, u2], gw=0).start()
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong Cache",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_UDP,
+            CONF_PORT: fake.port,
+            CONF_GATEWAY_ADDR: 0,
+        },
+    )
+    hub = ZhongHongHub(hass, entry)
+    hub.cfg.poll_interval = 0.05
+    await hub.async_start(initial_wait=1.0)
+    try:
+        await wait_until(lambda: (1, 2) in hub.units and hub.units[(1, 2)].fault_text == "P04")
+        u1_calls = 0
+        hub.async_add_state_listener((1, 1), lambda: nonlocal_inc())
+
+        def nonlocal_inc() -> None:
+            nonlocal u1_calls
+            u1_calls += 1
+
+        # Steady identical ST_ALL polls must short-circuit without firing unit listeners
+        raw_all = status_frame(0, P.ST_ALL, [u1, u2])
+        frame_all = P.decode_datagram(raw_all, 0)[0][0]
+        hub._on_frame(frame_all)
+        hub._on_frame(frame_all)
+        assert u1_calls == 0
+
+        # Missing unit in subsequent ST_BUS marks it offline
+        from tests.fake_gateway import bus_frame
+
+        hub._on_frame(P.decode_datagram(bus_frame(0, [u1]), 0)[0][0])
+        assert hub.units[(1, 1)].online is True
+        assert hub.units[(1, 2)].online is False
+    finally:
+        await hub.async_stop()
+        await fake.stop()

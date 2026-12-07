@@ -94,3 +94,57 @@ async def test_fault_code_and_gateway_rtt_sensors(hass) -> None:
         assert await hass.config_entries.async_unload(entry.entry_id)
     finally:
         await fake.stop()
+
+
+async def test_gateway_rtt_throttling_and_manufacturer_fault_attr(hass) -> None:
+    from custom_components.zhonghong_local.sensor import (
+        ZhongHongFaultSensor,
+        ZhongHongGatewayRttSensor,
+    )
+    from custom_components.zhonghong_local.core import ZhongHongHub
+    from tests.fake_gateway import fault_frame, status_frame
+
+    now = 100.0
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong Sensor Throttle",
+        data={CONF_HOST: "127.0.0.1", CONF_TRANSPORT: TRANSPORT_UDP, CONF_PORT: 43708},
+    )
+    hub = ZhongHongHub(hass, entry, clock=lambda: now)
+    unit, _ = hub._ensure_unit(1, 1)
+    unit.error_code = 12
+    hub.client.connected = True
+
+    rtt_sensor = ZhongHongGatewayRttSensor(hub)
+    rtt_writes = 0
+    rtt_sensor.async_write_ha_state = lambda: _inc()  # type: ignore[method-assign]
+
+    def _inc() -> None:
+        nonlocal rtt_writes
+        rtt_writes += 1
+
+    hub._on_rtt(1.0)
+    rtt_sensor._handle_hub_update()
+    assert rtt_writes == 1
+
+    # Sub-0.5ms jitter within 15s is throttled
+    now = 101.0
+    hub._on_rtt(1.15)
+    rtt_sensor._handle_hub_update()
+    assert rtt_writes == 1
+
+    # >= 0.5ms spike flushes immediately
+    now = 102.0
+    hub._on_rtt(1.8)
+    rtt_sensor._handle_hub_update()
+    assert rtt_writes == 2
+
+    # Manufacturer fault code appears in attribute when present and disappears cleanly
+    fault_sensor = ZhongHongFaultSensor(hub, 1, 1)
+    assert "manufacturer_fault_code" not in fault_sensor.extra_state_attributes
+    raw_f = fault_frame(0, [FakeUnit(1, 1, error=12, fault_text="E12")])
+    hub._on_frame(P.decode_datagram(raw_f, 0)[0][0])
+    assert fault_sensor.extra_state_attributes["manufacturer_fault_code"] == "E12"
+    raw_ok = status_frame(0, P.ST_ONE, [FakeUnit(1, 1, error=0)])
+    hub._on_frame(P.decode_datagram(raw_ok, 0)[0][0])
+    assert "manufacturer_fault_code" not in fault_sensor.extra_state_attributes

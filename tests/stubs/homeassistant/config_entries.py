@@ -62,6 +62,9 @@ class ConfigEntriesManager:
         self._entries[entry.entry_id] = entry
         return entry
 
+    def async_get_known_entry(self, entry_id: str) -> ConfigEntry:
+        return self._entries[entry_id]
+
     async def async_setup(self, entry_id: str) -> bool:
         entry = self._entries[entry_id]
         mod = importlib.import_module(f"custom_components.{entry.domain}")
@@ -180,7 +183,20 @@ class ConfigFlow:
 
 class OptionsFlow:
     hass: Any = None
-    config_entry: Any = None
+    handler: str | None = None
+    _config_entry: ConfigEntry | None = None
+
+    @property
+    def config_entry(self) -> ConfigEntry:
+        if self._config_entry is not None:
+            return self._config_entry
+        if self.hass is None or self.handler is None:
+            raise ValueError("The config entry is not available during initialisation")
+        return self.hass.config_entries.async_get_known_entry(self.handler)
+
+    @config_entry.setter
+    def config_entry(self, value: ConfigEntry | None) -> None:
+        self._config_entry = value
 
     def async_show_form(
         self,

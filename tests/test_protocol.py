@@ -189,3 +189,43 @@ def test_validate_host() -> None:
     for bad in ("", "   ", "http://10.0.0.9", "10.0.0.9:43708", "999.999.1.1", "bad host"):
         with pytest.raises(InvalidHostError):
             validate_host(bad)
+
+
+def test_gw18_fan_vs_heartbeat_and_resync() -> None:
+    # Gateway address 0x12 (18) + FN_FAN (0x34) collides with HEARTBEAT_BYTES prefix
+    fan_frame = P.command(0x12, P.FN_FAN, 0x04, 1, 1)
+    assert fan_frame[:2] == P.HEARTBEAT_BYTES
+
+    reader = P.FrameReader(None)
+    assert reader.feed(fan_frame[:2]) == []
+    out = reader.feed(fan_frame[2:])
+    assert len(out) == 1
+    assert out[0].gateway == 0x12 and out[0].function == P.FN_FAN
+    assert reader.heartbeats == 0 and reader.dropped == 0
+
+    # Pure trailing 0x12 0x34 heartbeat resolves on resync without dropping bytes
+    reader2 = P.FrameReader(None)
+    assert reader2.feed(P.HEARTBEAT_BYTES) == []
+    assert reader2.resync() == []
+    assert reader2.heartbeats == 1 and reader2.dropped == 0 and reader2.pending == 0
+
+
+def test_fault_frame_broadcast_echo_and_expect_uid() -> None:
+    payload = bytes((1, 2)) + b"E04\x00\x00\x00\x00\x00"
+    raw_fault = P.build(0, P.FN_STATUS, P.ST_FAULT, 1, payload)
+    frames, uid, dropped = P.decode_datagram(raw_fault, 0)
+    assert uid is None and dropped == 0 and len(frames) == 1
+    assert frames[0].statuses() == []
+    assert frames[0].faults() == [P.UnitFault(1, 2, "E04")]
+
+    # Multi-unit 7-byte broadcast control echo
+    echo = P.build(1, P.FN_POWER, 1, 0xFF, b"\xff\xff")
+    echo_frames = P.FrameReader(1).feed(echo)
+    assert len(echo_frames) == 1
+    assert echo_frames[0].addresses() == []
+
+    # 16-byte datagram treated as UID only when expect_uid=True
+    uid_bytes = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
+    assert P.decode_datagram(uid_bytes, 0, expect_uid=True)[1] == uid_bytes.hex().upper()
+    f_no, u_no, drop_no = P.decode_datagram(uid_bytes, 0, expect_uid=False)
+    assert f_no == [] and u_no is None and drop_no == 16
