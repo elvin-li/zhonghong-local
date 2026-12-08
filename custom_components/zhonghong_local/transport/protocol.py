@@ -83,10 +83,23 @@ HEARTBEAT_BYTES = b"\x12\x34"
 _HB0 = HEARTBEAT_BYTES[0]
 _HB1 = HEARTBEAT_BYTES[1]
 MAX_FRAME = HEADER_LEN + 10 * 255 + 1
+_BUF_SHRINK_THRESHOLD = 256
 _QUERY_GW_ID = b"\xff\xb0\x00\x00\x00\x00\xaf"
-_QUERY_ALL: dict[int, bytes] = {}
-_QUERY_BUS: dict[int, bytes] = {}
-_QUERY_FAULTS: dict[int, bytes] = {}
+_QUERY_ALL_FIXED = (
+    b"\x00\x50\xff\xff\xff\xff\x4c",
+    b"\x01\x50\xff\xff\xff\xff\x4d",
+    b"\x02\x50\xff\xff\xff\xff\x4e",
+)
+_QUERY_BUS_FIXED = (
+    b"\x00\x50\x02\xff\xff\xff\x4f",
+    b"\x01\x50\x02\xff\xff\xff\x50",
+    b"\x02\x50\x02\xff\xff\xff\x51",
+)
+_QUERY_FAULTS_FIXED = (
+    b"\x00\x50\x04\xff\xff\xff\x51",
+    b"\x01\x50\x04\xff\xff\xff\x52",
+    b"\x02\x50\x04\xff\xff\xff\x53",
+)
 
 
 class ZhongHongProtocolError(ValueError):
@@ -124,40 +137,37 @@ def build(
 
 def query_all(gateway: int) -> bytes:
     """Build status-of-all-units query (also used as health/sync probe)."""
-    if type(gateway) is int and 0 <= gateway <= 0xFF:
-        frame = _QUERY_ALL.get(gateway)
-        if frame is None:
-            frame = bytes(
+    if type(gateway) is int:
+        if 0 <= gateway <= 2:
+            return _QUERY_ALL_FIXED[gateway]
+        if 0 <= gateway <= 0xFF:
+            return bytes(
                 (gateway, FN_STATUS, ST_ALL, 0xFF, 0xFF, 0xFF, (gateway + 0x34C) & 0xFF)
             )
-            _QUERY_ALL[gateway] = frame
-        return frame
     return build(gateway, FN_STATUS, ST_ALL, 0xFF, b"\xff\xff")
 
 
 def query_bus(gateway: int) -> bytes:
     """Build indoor-unit bus presence query."""
-    if type(gateway) is int and 0 <= gateway <= 0xFF:
-        frame = _QUERY_BUS.get(gateway)
-        if frame is None:
-            frame = bytes(
+    if type(gateway) is int:
+        if 0 <= gateway <= 2:
+            return _QUERY_BUS_FIXED[gateway]
+        if 0 <= gateway <= 0xFF:
+            return bytes(
                 (gateway, FN_STATUS, ST_BUS, 0xFF, 0xFF, 0xFF, (gateway + 0x24F) & 0xFF)
             )
-            _QUERY_BUS[gateway] = frame
-        return frame
     return build(gateway, FN_STATUS, ST_BUS, 0xFF, b"\xff\xff")
 
 
 def query_faults(gateway: int) -> bytes:
     """Build V2.37 OEM ASCII fault-code query."""
-    if type(gateway) is int and 0 <= gateway <= 0xFF:
-        frame = _QUERY_FAULTS.get(gateway)
-        if frame is None:
-            frame = bytes(
+    if type(gateway) is int:
+        if 0 <= gateway <= 2:
+            return _QUERY_FAULTS_FIXED[gateway]
+        if 0 <= gateway <= 0xFF:
+            return bytes(
                 (gateway, FN_STATUS, ST_FAULT, 0xFF, 0xFF, 0xFF, (gateway + 0x251) & 0xFF)
             )
-            _QUERY_FAULTS[gateway] = frame
-        return frame
     return build(gateway, FN_STATUS, ST_FAULT, 0xFF, b"\xff\xff")
 
 
@@ -436,7 +446,10 @@ class FrameReader:
     def resync(self) -> list[Frame]:
         """Drop one stalled leading byte and drain any valid frames behind it."""
         if self._buf == HEARTBEAT_BYTES:
-            self._buf.clear()
+            if self._buf.__sizeof__() > _BUF_SHRINK_THRESHOLD:
+                self._buf = bytearray()
+            else:
+                self._buf.clear()
             self.heartbeats += 1
             return []
         if self._buf:
@@ -505,6 +518,8 @@ class FrameReader:
         if len(buf) > MAX_FRAME:
             self.dropped += len(buf)
             buf.clear()
+        if not buf and buf.__sizeof__() > _BUF_SHRINK_THRESHOLD:
+            self._buf = bytearray()
 
 
 def decode_datagram(

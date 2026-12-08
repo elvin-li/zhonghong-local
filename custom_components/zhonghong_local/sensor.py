@@ -42,9 +42,20 @@ class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
 
     _attr_translation_key = "fault_code"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _unrecorded_attributes = frozenset(
+        {"fault_code", "fault_hex", "has_fault", "unit_address"}
+    )
 
     def __init__(self, hub: ZhongHongHub, outdoor: int, indoor: int) -> None:
         super().__init__(hub, outdoor, indoor, unique_suffix="_fault")
+        self._unit_addr = f"{outdoor}-{indoor}"
+        self._ok_attrs: dict[str, Any] = {
+            "fault_code": 0,
+            "fault_hex": "0x00",
+            "has_fault": False,
+            "unit_address": self._unit_addr,
+        }
+        self._last_written_sig: tuple[bool, int | None, str | None] | None = None
 
     @property
     def icon(self) -> str:
@@ -62,15 +73,31 @@ class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         unit = self._unit
         code = unit.error_code if unit is not None else 0
+        fault_text = unit.fault_text if unit is not None else None
+        if code == 0 and not fault_text:
+            return self._ok_attrs
         attrs: dict[str, Any] = {
             "fault_code": code,
             "fault_hex": f"0x{code:02X}",
             "has_fault": code != 0,
-            "unit_address": f"{self._outdoor}-{self._indoor}",
+            "unit_address": self._unit_addr,
         }
-        if unit is not None and unit.fault_text:
-            attrs["manufacturer_fault_code"] = unit.fault_text
+        if fault_text:
+            attrs["manufacturer_fault_code"] = fault_text
         return attrs
+
+    @callback
+    def _handle_hub_update(self) -> None:
+        unit = self._unit
+        sig = (
+            self.available,
+            self.native_value,
+            unit.fault_text if unit is not None else None,
+        )
+        if sig == self._last_written_sig:
+            return
+        self._last_written_sig = sig
+        self.async_write_ha_state()
 
 
 class ZhongHongGatewayRttSensor(SensorEntity):
@@ -84,11 +111,16 @@ class ZhongHongGatewayRttSensor(SensorEntity):
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_suggested_display_precision = 2
     _attr_icon = "mdi:lan-connect"
+    _unrecorded_attributes = frozenset(
+        {"transport", "port", "active_gateway", "rtt_ewma_ms", "frames_received", "sessions"}
+    )
 
     def __init__(self, hub: ZhongHongHub) -> None:
         self._hub = hub
         self._attr_unique_id = f"{hub.entry.entry_id}_rtt"
         self._attr_device_info = hub.gateway_device_info()
+        self._transport = hub.cfg.transport
+        self._port = hub.cfg.effective_port
         self._last_written_rtt: float | None = None
         self._last_written_ts: float | None = None
         self._last_written_connected: bool | None = None
@@ -109,8 +141,8 @@ class ZhongHongGatewayRttSensor(SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         ewma = self._hub.rtt_ewma_ms
         return {
-            "transport": self._hub.cfg.transport,
-            "port": self._hub.cfg.effective_port,
+            "transport": self._transport,
+            "port": self._port,
             "active_gateway": self._hub.client.active_gateway,
             "rtt_ewma_ms": round(ewma, 2) if ewma is not None else None,
             "frames_received": self._hub.client.frames,
@@ -130,19 +162,22 @@ class ZhongHongGatewayRttSensor(SensorEntity):
         connected = self._hub.connected
         gw = self._hub.client.active_gateway
         sessions = self._hub.client.sessions
+        recent = self._last_written_ts is not None and (now - self._last_written_ts) < 1.0
+        rtt_jump = (
+            not recent
+            and cur is not None
+            and self._last_written_rtt is not None
+            and abs(cur - self._last_written_rtt) >= 0.5
+        )
 
         should_write = (
             self._last_written_connected != connected
             or self._last_written_gw != gw
             or self._last_written_sessions != sessions
             or (cur is None) != (self._last_written_rtt is None)
-            or (
-                cur is not None
-                and self._last_written_rtt is not None
-                and abs(cur - self._last_written_rtt) >= 0.5
-            )
+            or rtt_jump
             or self._last_written_ts is None
-            or (now - self._last_written_ts) >= 15.0
+            or (now - self._last_written_ts) >= 60.0
         )
         if not should_write:
             return

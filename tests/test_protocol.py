@@ -285,3 +285,38 @@ def test_haif_hi32_capture_banner_and_offline_slot_decoding() -> None:
     assert empty_slot[0].raw_power == P.ONLINE_OFF
     assert empty_slot[0].is_offline is True
     assert empty_slot[0].on is False
+
+
+def test_fixed_query_frames_and_reader_buffer_shrink() -> None:
+    for gw in (0, 1, 2):
+        assert P.query_all(gw) is P.query_all(gw)
+        assert P.query_bus(gw) is P.query_bus(gw)
+        assert P.query_faults(gw) is P.query_faults(gw)
+
+    for gw in (3, 127, 255):
+        for builder, expected_head in (
+            (P.query_all, (gw, P.FN_STATUS, P.ST_ALL, 0xFF, 0xFF, 0xFF)),
+            (P.query_bus, (gw, P.FN_STATUS, P.ST_BUS, 0xFF, 0xFF, 0xFF)),
+            (P.query_faults, (gw, P.FN_STATUS, P.ST_FAULT, 0xFF, 0xFF, 0xFF)),
+        ):
+            frame = builder(gw)
+            assert len(frame) == 7
+            assert tuple(frame[:6]) == expected_head
+            assert frame[6] == (sum(expected_head) & 0xFF)
+
+    reader = P.FrameReader(1)
+    big = status_frame(1, P.ST_ALL, [FakeUnit(1, i) for i in range(1, 121)])
+    assert len(big) > 1200
+    decoded = reader.feed(big)
+    assert len(decoded) == 1
+    assert len(decoded[0].statuses()) == 120
+    assert reader.pending == 0
+    assert reader._buf.__sizeof__() <= 256
+
+    hb_reader = P.FrameReader(1)
+    hb_reader._buf.extend(P.HEARTBEAT_BYTES + b"\x00" * 1024)
+    del hb_reader._buf[2:]
+    assert hb_reader._buf == P.HEARTBEAT_BYTES
+    assert hb_reader.resync() == []
+    assert hb_reader.heartbeats == 1
+    assert hb_reader._buf.__sizeof__() <= 256

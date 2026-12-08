@@ -45,7 +45,14 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 _LOGGER = logging.getLogger(__name__)
-_LEGACY_KONG_DIAO_RE = re.compile(r"^(climate|sensor)\.kong_diao_(\d+)_(\d+)(.*)$")
+_LEGACY_KONG_DIAO_RE: re.Pattern[str] | None = None
+
+
+def _legacy_kong_diao_re() -> re.Pattern[str]:
+    global _LEGACY_KONG_DIAO_RE
+    if _LEGACY_KONG_DIAO_RE is None:
+        _LEGACY_KONG_DIAO_RE = re.compile(r"^(climate|sensor)\.kong_diao_(\d+)_(\d+)(.*)$")
+    return _LEGACY_KONG_DIAO_RE
 
 
 @dataclass(slots=True)
@@ -110,6 +117,34 @@ class UnitState:
 class ZhongHongHub:
     """Manages one ZhongHong VRF gateway and all indoor units on its RS-485 bus."""
 
+    __slots__ = (
+        "_bg_tasks",
+        "_bus_addrs",
+        "_clock",
+        "_confirm_window",
+        "_fault_query_cooldown",
+        "_last_active_gw",
+        "_last_all_payload",
+        "_offline_grace",
+        "_offline_timer",
+        "_pending_addrs",
+        "_readback_delays",
+        "_readback_tasks",
+        "_state_listeners",
+        "_stopped",
+        "_unit_listeners",
+        "cfg",
+        "client",
+        "entry",
+        "hass",
+        "initial_sync",
+        "last_error",
+        "rtt_ewma_ms",
+        "rtt_ms",
+        "unit_names",
+        "units",
+    )
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -156,8 +191,8 @@ class ZhongHongHub:
         self.rtt_ms: float | None = None
         self.rtt_ewma_ms: float | None = None
 
-        self._unit_listeners: list[Callable[[tuple[int, int]], None]] = []
-        self._state_listeners: dict[tuple[int, int] | None, list[Callable[[], None]]] = {}
+        self._unit_listeners: tuple[Callable[[tuple[int, int]], None], ...] = ()
+        self._state_listeners: dict[tuple[int, int] | None, tuple[Callable[[], None], ...]] = {}
         self._offline_timer: asyncio.TimerHandle | None = None
         self._stopped = False
         self._last_all_payload: bytes | None = None
@@ -282,9 +317,14 @@ class ZhongHongHub:
             if dev.name == f"空调 {out}-{ind}":
                 dev_reg.async_update_device(dev.id, name=default_unit_name(out, ind))
 
+        legacy_re: re.Pattern[str] | None = None
         for reg_entry in list(er.async_entries_for_config_entry(ent_reg, self.entry.entry_id)):
-            match = _LEGACY_KONG_DIAO_RE.match(reg_entry.entity_id)
-            if not match or reg_entry.name is not None:
+            if reg_entry.name is not None or "kong_diao_" not in reg_entry.entity_id:
+                continue
+            if legacy_re is None:
+                legacy_re = _legacy_kong_diao_re()
+            match = legacy_re.match(reg_entry.entity_id)
+            if not match:
                 continue
             domain, out_s, ind_s, suffix = match.groups()
             addr = (int(out_s), int(ind_s))
@@ -351,11 +391,12 @@ class ZhongHongHub:
         self, listener: Callable[[tuple[int, int]], None]
     ) -> Callable[[], None]:
         """Subscribe to newly discovered indoor unit addresses."""
-        self._unit_listeners.append(listener)
+        self._unit_listeners = (*self._unit_listeners, listener)
 
         def _remove() -> None:
-            if listener in self._unit_listeners:
-                self._unit_listeners.remove(listener)
+            cur = self._unit_listeners
+            if listener in cur:
+                self._unit_listeners = tuple(cb for cb in cur if cb is not listener)
 
         return _remove
 
@@ -363,24 +404,33 @@ class ZhongHongHub:
         self, addr: tuple[int, int] | None, listener: Callable[[], None]
     ) -> Callable[[], None]:
         """Subscribe to state updates for *addr* (or gateway updates when ``None``)."""
-        bucket = self._state_listeners.setdefault(addr, [])
-        bucket.append(listener)
+        cur = self._state_listeners.get(addr, ())
+        self._state_listeners[addr] = (*cur, listener)
 
         def _remove() -> None:
-            if listener in bucket:
-                bucket.remove(listener)
+            bucket = self._state_listeners.get(addr)
+            if bucket and listener in bucket:
+                nxt = tuple(cb for cb in bucket if cb is not listener)
+                if nxt:
+                    self._state_listeners[addr] = nxt
+                else:
+                    self._state_listeners.pop(addr, None)
 
         return _remove
 
     def _notify_state(self, addr: tuple[int, int] | None) -> None:
-        for listener in list(self._state_listeners.get(addr, ())):
-            with contextlib.suppress(Exception):
+        for listener in self._state_listeners.get(addr, ()):
+            try:
                 listener()
+            except Exception:
+                pass
 
     def _notify_new_unit(self, addr: tuple[int, int]) -> None:
-        for listener in list(self._unit_listeners):
-            with contextlib.suppress(Exception):
+        for listener in self._unit_listeners:
+            try:
                 listener(addr)
+            except Exception:
+                pass
 
     # -------------------------------------------------------------- frame handling
 
@@ -533,13 +583,20 @@ class ZhongHongHub:
             for i in range(0, len(p) - 9, 10):
                 addr = (p[i], p[i + 1])
                 raw_power = p[i + 2]
-                rec = p[i : i + 9]
                 unit = self.units.get(addr)
                 if raw_power == P.ONLINE_OFF or raw_power > 0x03:
                     if unit is not None and not unit.pending and unit.online:
                         unit.online = False
                         unit.raw_status = None
                         self._notify_state(addr)
+                    continue
+                if (
+                    unit is not None
+                    and unit.online
+                    and not unit.pending
+                    and unit.raw_status is not None
+                    and p.startswith(unit.raw_status, i)
+                ):
                     continue
                 if (
                     unit is None
@@ -552,33 +609,24 @@ class ZhongHongHub:
                     )
                 ):
                     continue
-                if (
-                    unit is not None
-                    and unit.online
-                    and not unit.pending
-                    and unit.raw_status == rec
-                ):
-                    continue
 
-                st = P.UnitStatus(
-                    outdoor=p[i],
-                    indoor=p[i + 1],
-                    on=bool(raw_power & 1),
-                    target=p[i + 3],
-                    mode=p[i + 4],
-                    fan=p[i + 5],
-                    room=p[i + 6],
-                    error=p[i + 7],
-                    swing=p[i + 8],
-                    raw_power=raw_power,
-                )
+                rec = p[i : i + 9]
                 if unit is None:
                     unit, created = self._ensure_unit(*addr)
                 else:
                     created = False
 
                 prev_err = unit.error_code
-                changed = self._apply_unit_status(unit, st)
+                changed = self._apply_unit_raw(
+                    unit,
+                    raw_power,
+                    p[i + 3],
+                    p[i + 4],
+                    p[i + 5],
+                    p[i + 6],
+                    p[i + 7],
+                    p[i + 8],
+                )
                 if not unit.pending:
                     self._pending_addrs.discard(addr)
                     if unit.online:
@@ -625,40 +673,76 @@ class ZhongHongHub:
             unit.fault_text,
         )
 
-    def _apply_unit_status(self, unit: UnitState, st: P.UnitStatus) -> bool:
-        now = self._clock()
-        before = self._unit_snapshot(unit)
+    def _apply_unit_raw(
+        self,
+        unit: UnitState,
+        raw_power: int,
+        target: int,
+        mode: int,
+        fan: int,
+        room: int,
+        error: int,
+        swing: int,
+    ) -> bool:
+        pending = unit.pending
+        if pending:
+            before = self._unit_snapshot(unit)
+        else:
+            prev_online = unit.online
+            prev_has_status = unit.has_status
+            prev_on = unit.on
+            prev_target = unit.target_temp
+            prev_mode = unit.mode
+            prev_fan = unit.fan
+            prev_room = unit.room_temp
+            prev_error = unit.error_code
+            prev_swing = unit.swing
 
+        on = bool(raw_power & 1)
         unit.online = True
         unit.has_status = True
-        unit.on = st.on
-        if P.TEMP_MIN <= st.target <= P.TEMP_MAX:
-            unit.target_temp = st.target
-        elif st.target > 0 and unit.target_temp is None:
-            unit.target_temp = st.target
-        if st.mode in P.MODES:
-            unit.mode = st.mode
-        if st.fan in P.FANS:
-            unit.fan = st.fan
-        room_val = st.room - 256 if st.room >= 0x80 else st.room
+        unit.on = on
+        if P.TEMP_MIN <= target <= P.TEMP_MAX:
+            unit.target_temp = target
+        elif target > 0 and unit.target_temp is None:
+            unit.target_temp = target
+        if mode in P.MODES:
+            unit.mode = mode
+        if fan in P.FANS:
+            unit.fan = fan
+        room_val = room - 256 if room >= 0x80 else room
         if -40 <= room_val <= 100:
             unit.room_temp = float(room_val)
-        unit.error_code = st.error
-        unit.swing = st.swing
+        unit.error_code = error
+        unit.swing = swing
 
+        if not pending:
+            return (
+                not prev_online
+                or not prev_has_status
+                or unit.on != prev_on
+                or unit.target_temp != prev_target
+                or unit.mode != prev_mode
+                or unit.fan != prev_fan
+                or unit.room_temp != prev_room
+                or unit.error_code != prev_error
+                or unit.swing != prev_swing
+            )
+
+        now = self._clock()
         reported_by_fn: dict[int, int | None] = {
-            P.FN_POWER: 1 if st.on else 0,
+            P.FN_POWER: 1 if on else 0,
             P.FN_TARGET: unit.target_temp,
             P.FN_MODE: unit.mode,
             P.FN_FAN: unit.fan,
             P.FN_SWING: unit.swing,
         }
-        for fn, (optimistic_raw, deadline) in list(unit.pending.items()):
+        for fn, (optimistic_raw, deadline) in list(pending.items()):
             reported = reported_by_fn.get(fn)
             if reported == optimistic_raw or now >= deadline:
-                del unit.pending[fn]
+                del pending[fn]
 
-        if not unit.pending:
+        if not pending:
             if unit.expire_timer is not None:
                 unit.expire_timer.cancel()
                 unit.expire_timer = None

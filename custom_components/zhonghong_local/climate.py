@@ -14,6 +14,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.restore_state import RestoreEntity
 
@@ -50,6 +51,16 @@ HVAC_MODE_TO_RAW: dict[HVACMode, int] = {
     hvac: raw for raw, hvac in RAW_TO_HVAC_MODE.items()
 }
 
+_HVAC_MODES: list[HVACMode] = [
+    HVACMode.OFF,
+    HVACMode.COOL,
+    HVACMode.HEAT,
+    HVACMode.DRY,
+    HVACMode.FAN_ONLY,
+    HVACMode.AUTO,
+]
+_VALID_HVAC_BY_VALUE: dict[str, HVACMode] = {mode.value: mode for mode in _HVAC_MODES}
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -70,15 +81,8 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
     _attr_name = None
     _attr_translation_key = CLIMATE_TRANSLATION_KEY
     _attr_target_temperature_step = 1.0
-    _attr_hvac_modes = [
-        HVACMode.OFF,
-        HVACMode.COOL,
-        HVACMode.HEAT,
-        HVACMode.DRY,
-        HVACMode.FAN_ONLY,
-        HVACMode.AUTO,
-    ]
-    _attr_fan_modes = list(FAN_MODES)
+    _attr_hvac_modes = _HVAC_MODES
+    _attr_fan_modes = FAN_MODES
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.FAN_MODE
@@ -88,10 +92,18 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_native_min_temp = float(P.TEMP_MIN)
     _attr_native_max_temp = float(P.TEMP_MAX)
+    _unrecorded_attributes = frozenset({"outdoor_addr", "indoor_addr", "unit_address"})
 
     def __init__(self, hub: ZhongHongHub, outdoor: int, indoor: int) -> None:
         super().__init__(hub, outdoor, indoor)
 
+        self._ok_attrs: dict[str, Any] = {
+            "outdoor_addr": outdoor,
+            "indoor_addr": indoor,
+            "unit_address": f"{outdoor}-{indoor}",
+            "fault_code": 0,
+        }
+        self._last_written_sig: tuple[Any, ...] | None = None
         self._restored_hvac_mode: HVACMode | None = None
         self._restored_target_temp: float | None = None
         self._restored_current_temp: float | None = None
@@ -109,9 +121,9 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
         if last_state is None or last_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
 
-        valid_hvac = {m.value: m for m in self._attr_hvac_modes}
-        if last_state.state in valid_hvac:
-            self._restored_hvac_mode = valid_hvac[last_state.state]
+        restored_mode = _VALID_HVAC_BY_VALUE.get(last_state.state)
+        if restored_mode is not None:
+            self._restored_hvac_mode = restored_mode
 
         attrs = last_state.attributes or {}
         if attrs.get(ATTR_TEMPERATURE) is not None:
@@ -169,12 +181,26 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         unit = self._unit
-        return {
-            "outdoor_addr": self._outdoor,
-            "indoor_addr": self._indoor,
-            "unit_address": f"{self._outdoor}-{self._indoor}",
-            "fault_code": unit.error_code if unit is not None else 0,
-        }
+        code = unit.error_code if unit is not None else 0
+        if code == 0:
+            return self._ok_attrs
+        return {**self._ok_attrs, "fault_code": code}
+
+    @callback
+    def _handle_hub_update(self) -> None:
+        unit = self._unit
+        sig = (
+            self.available,
+            self.hvac_mode,
+            self.native_target_temperature,
+            self.native_current_temperature,
+            self.fan_mode,
+            unit.error_code if unit is not None else 0,
+        )
+        if sig == self._last_written_sig:
+            return
+        self._last_written_sig = sig
+        self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new target HVAC mode (OFF turns power off; active modes turn power on)."""

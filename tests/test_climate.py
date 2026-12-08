@@ -87,6 +87,18 @@ async def test_climate_modes_7_fan_speeds_suggested_area_and_live_discovery(hass
         assert ac_dining.target_temperature == 25.0
         assert ac_dining.current_temperature == 27.0
         assert ac_master.hvac_mode == HVACMode.OFF
+        assert ac_dining._unrecorded_attributes == frozenset(
+            {"outdoor_addr", "indoor_addr", "unit_address"}
+        )
+        ok_attrs = ac_dining.extra_state_attributes
+        assert ok_attrs is ac_dining.extra_state_attributes
+        assert ok_attrs["fault_code"] == 0
+        ac_dining._unit.error_code = 7
+        err_attrs = ac_dining.extra_state_attributes
+        assert err_attrs is not ok_attrs
+        assert err_attrs["fault_code"] == 7
+        assert ok_attrs["fault_code"] == 0
+        ac_dining._unit.error_code = 0
 
         # Cycle HVAC modes
         for mode, expected_raw in (

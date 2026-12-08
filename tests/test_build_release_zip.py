@@ -1,6 +1,7 @@
 """Tests for scripts/build_release_zip.py and scripts/changelog_section.py."""
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 import zipfile
@@ -39,6 +40,16 @@ def test_build_release_zip_has_integration_at_root_and_is_deterministic(
         assert manifest["domain"] == "zhonghong_local"
         assert manifest["version"] == ver
         assert manifest["requirements"] == []
+
+        for name in names:
+            raw = zf.read(name)
+            if name.endswith(".py"):
+                tree = ast.parse(raw.decode("utf-8"))
+                assert ast.get_docstring(tree) is None
+            elif name.endswith(".json"):
+                assert b"\n" not in raw
+            elif name.endswith(".png"):
+                assert zf.getinfo(name).compress_type == zipfile.ZIP_STORED
 
 
 def test_build_release_zip_rejects_mismatched_tag(tmp_path: Path) -> None:

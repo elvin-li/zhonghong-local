@@ -2,6 +2,14 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.7] - 2026-12-08
+
+### Changed
+- **Zero-Allocation Hot Paths & Memory Reduction**: Added `__slots__` across `ZhongHongHub`, `_GatewaySession`, `ZhongHongUdpClient`, and `ZhongHongTcpClient`; added an identical-datagram fast path in `ZhongHongUdpClient`; reclaimed high-water `FrameReader` buffers above `256 B`; replaced global query dicts with fixed immutable tuples for gateways `0–2`; switched listener buckets to copy-on-write `tuple`s; replaced per-unit `9 B` slicing and `UnitStatus`/dict allocations with zero-alloc `startswith` and scalar `_apply_unit_raw` dispatch; and made regex compilation lazy with an O(1) prefix fast path in `infer_suggested_area`.
+- **Entity State Deduplication & HA `recorder` SQLite Relief**: Added `_unrecorded_attributes` on `ZhongHongClimateEntity`, `ZhongHongFaultSensor`, and `ZhongHongGatewayRttSensor` (`-95%` daily `state_attributes` churn); pre-cached zero-fault `extra_state_attributes` dicts; added state signature deduplication on climate and fault sensors; and increased steady gateway RTT reporting cadence to `60.0 s` with a `1.0 s` spike cooldown.
+- **Compact Release Archive & Brand Assets**: Quantized `brand/*.png` to premultiplied 256-color indexed RGBA palettes (`-56.7%` PNG asset size at `59–63 dB` PSNR), stripped Python comments/docstrings via AST/tokenize in `scripts/build_release_zip.py`, minified `.json` assets, and stored `.png` entries with `ZIP_STORED` (`zhonghong_local.zip` reduced from `131.7 KB` to `77.5 KB`, `-41.2%`).
+- **Bilingual Documentation**: Updated `README.md`, `info.md`, and repository metadata with symmetric English and Simplified Chinese documentation.
+
 ## [0.1.6] - 2026-12-07
 
 ### Fixed

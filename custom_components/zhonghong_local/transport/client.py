@@ -25,12 +25,19 @@ from .protocol import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-READ_CHUNK = 4096
+READ_CHUNK = 1024
 UDP_BUS_POLL_EVERY = 30
 _CLEANUPS: set[asyncio.Future[Any]] = set()
-_HOSTNAME_RE = re.compile(
-    r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*\.?$"
-)
+_HOSTNAME_RE: re.Pattern[str] | None = None
+
+
+def _hostname_re() -> re.Pattern[str]:
+    global _HOSTNAME_RE
+    if _HOSTNAME_RE is None:
+        _HOSTNAME_RE = re.compile(
+            r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*\.?$"
+        )
+    return _HOSTNAME_RE
 
 
 class InvalidHostError(ValueError):
@@ -58,7 +65,7 @@ def validate_host(host: str) -> str:
         pass
     if ":" in cleaned:
         raise InvalidHostError(f"Port must not be included in host: {host!r}")
-    if not _HOSTNAME_RE.match(cleaned) or cleaned.replace(".", "").isdigit():
+    if not _hostname_re().match(cleaned) or cleaned.replace(".", "").isdigit():
         raise InvalidHostError(f"Invalid hostname or IP address: {host!r}")
     return cleaned
 
@@ -247,6 +254,30 @@ def _fail_all_acks(acks: dict[bytes, deque[asyncio.Future[None]]], msg: str) -> 
 class _GatewaySession:
     """Shared lifecycle, paced command queue, ack tracking, and query helpers."""
 
+    __slots__ = (
+        "_acks",
+        "_backoff",
+        "_clock",
+        "_cmd_lock",
+        "_last_cmd_ts",
+        "_on_frame",
+        "_on_rtt",
+        "_on_state",
+        "_probe_sent_at",
+        "_stopped",
+        "_task",
+        "active_gateway",
+        "cfg",
+        "connected",
+        "frames",
+        "gateway_uid",
+        "last_probe_rtt_ms",
+        "last_rx",
+        "probe_failures",
+        "probes",
+        "sessions",
+    )
+
     _task_prefix: str = "zhonghong_local"
     _close_msg: str = "ZhongHong session closed"
     _not_connected_msg: str = "ZhongHong gateway not connected"
@@ -352,8 +383,10 @@ class _GatewaySession:
                 self.active_gateway = frame.gateway
             if self._acks and frame.function in P.CONTROL_FUNCTIONS:
                 _pop_ack(self._acks, frame.raw)
-            with contextlib.suppress(Exception):
+            try:
                 self._on_frame(frame)
+            except Exception:
+                pass
 
     async def send_command(
         self, function: int, value: int, outdoor: int, indoor: int
@@ -419,6 +452,20 @@ class ZhongHongUdpClient(_GatewaySession):
     _not_connected_msg = "ZhongHong UDP gateway not connected"
     _echo_timeout_msg = "ZhongHong gateway did not echo UDP command"
 
+    __slots__ = (
+        "_awaiting_uid",
+        "_create_endpoint",
+        "_got_frame_flag",
+        "_last_dgram",
+        "_last_dgram_frame",
+        "_rx_flag",
+        "_rx_waiter",
+        "_sleep_waiter",
+        "_transport",
+        "_udp_error",
+        "dropped_bytes",
+    )
+
     def __init__(
         self,
         cfg: GatewayConfig,
@@ -445,6 +492,8 @@ class ZhongHongUdpClient(_GatewaySession):
         self._rx_flag = False
         self._got_frame_flag = False
         self._awaiting_uid = True
+        self._last_dgram: bytes | None = None
+        self._last_dgram_frame: P.Frame | None = None
         self.dropped_bytes = 0
 
     def _clear_waiters(self) -> None:
@@ -463,6 +512,8 @@ class ZhongHongUdpClient(_GatewaySession):
         self._close_acks_and_notify(err)
         self._clear_waiters()
         self._udp_error = None
+        self._last_dgram = None
+        self._last_dgram_frame = None
         tr, self._transport = self._transport, None
         if tr is not None:
             tr.close()
@@ -538,6 +589,8 @@ class ZhongHongUdpClient(_GatewaySession):
         self._got_frame_flag = False
         self._rx_flag = False
         self._awaiting_uid = self.gateway_uid is None
+        self._last_dgram = None
+        self._last_dgram_frame = None
         self._last_cmd_ts = None
         self.active_gateway = cfg.gateway_addr
 
@@ -592,6 +645,22 @@ class ZhongHongUdpClient(_GatewaySession):
             self._on_rtt(self.last_probe_rtt_ms)
 
     def _on_datagram(self, data: bytes) -> None:
+        cached = self._last_dgram_frame
+        if self.connected and cached is not None and data == self._last_dgram:
+            self.last_rx = self._clock()
+            self.probe_failures = 0
+            self._awaiting_uid = False
+            self._got_frame_flag = True
+            self._rx_flag = True
+            if self._rx_waiter is not None and not self._rx_waiter.done():
+                self._rx_waiter.set_result(None)
+            self.frames += 1
+            try:
+                self._on_frame(cached)
+            except Exception:
+                pass
+            return
+
         expected_gw = self.active_gateway if self.connected else None
         frames, uid, dropped = P.decode_datagram(
             data, expected_gw, expect_uid=self._awaiting_uid
@@ -601,6 +670,12 @@ class ZhongHongUdpClient(_GatewaySession):
             self.gateway_uid = uid
         if not frames:
             return
+        if len(frames) == 1 and frames[0].function == P.FN_STATUS:
+            self._last_dgram = data
+            self._last_dgram_frame = frames[0]
+        else:
+            self._last_dgram = None
+            self._last_dgram_frame = None
         now = self._clock()
         self.last_rx = now
         self.active_gateway = frames[0].gateway
@@ -641,6 +716,18 @@ class ZhongHongTcpClient(_GatewaySession):
     _close_msg = "ZhongHong TCP connection closed"
     _not_connected_msg = "ZhongHong TCP gateway not connected"
     _echo_timeout_msg = "ZhongHong gateway did not echo TCP command"
+
+    __slots__ = (
+        "_got_frame",
+        "_got_status",
+        "_last_sync_at",
+        "_open",
+        "_reader",
+        "_rx",
+        "_write_lock",
+        "_writer",
+        "decoder",
+    )
 
     def __init__(
         self,
