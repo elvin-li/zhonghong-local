@@ -120,6 +120,8 @@ class ZhongHongHub:
     __slots__ = (
         "_bg_tasks",
         "_bus_addrs",
+        "_bus_known",
+        "_bus_query_cooldown",
         "_clock",
         "_confirm_window",
         "_fault_query_cooldown",
@@ -128,8 +130,10 @@ class ZhongHongHub:
         "_offline_grace",
         "_offline_timer",
         "_pending_addrs",
+        "_pending_discovery",
         "_readback_delays",
         "_readback_tasks",
+        "_rejected_bus_addrs",
         "_state_listeners",
         "_stopped",
         "_unit_listeners",
@@ -152,7 +156,7 @@ class ZhongHongHub:
         *,
         confirm_window: float = 10.0,
         offline_grace: float = 30.0,
-        readback_delays: tuple[float, ...] = (1.5, 4.5),
+        readback_delays: tuple[float, ...] = (0.7, 2.2),
         clock: Callable[[], float] = time.monotonic,
         client_override: ZhongHongUdpClient | ZhongHongTcpClient | None = None,
     ) -> None:
@@ -198,6 +202,10 @@ class ZhongHongHub:
         self._last_all_payload: bytes | None = None
         self._pending_addrs: set[tuple[int, int]] = set()
         self._bus_addrs: set[tuple[int, int]] = set()
+        self._bus_known = False
+        self._bus_query_cooldown: float = 0.0
+        self._pending_discovery: dict[tuple[int, int], bytes] = {}
+        self._rejected_bus_addrs: set[tuple[int, int]] = set()
         self._last_active_gw: int | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._readback_tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
@@ -338,24 +346,38 @@ class ZhongHongHub:
             if ent_reg.async_get(new_id) is None:
                 ent_reg.async_update_entity(reg_entry.entity_id, new_entity_id=new_id)
 
+    def _parse_unit_unique_id(self, unique_id: str) -> tuple[int, int] | None:
+        prefix = f"{self.entry.entry_id}_"
+        if not unique_id.startswith(prefix):
+            return None
+        rest = unique_id[len(prefix) :]
+        if rest.endswith("_fault"):
+            rest = rest[:-6]
+        parts = rest.split("_")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return (int(parts[0]), int(parts[1]))
+        return None
+
     def _prune_orphan_registry_devices(self, online_bus_addrs: set[tuple[int, int]]) -> None:
-        """Remove unconfigured orphan devices that are absent from an authoritative ST_BUS reply."""
+        """Remove unconfigured orphan devices and entities absent from an authoritative ST_BUS reply."""
         dev_reg = dr.async_get(self.hass)
         ent_reg = er.async_get(self.hass)
+        keep_addrs = online_bus_addrs | set(self.units) | set(self.unit_names)
         for dev in list(dr.async_entries_for_config_entry(dev_reg, self.entry.entry_id)):
             addr = self._parse_unit_device_addr(dev.identifiers)
-            if (
-                addr is None
-                or addr in online_bus_addrs
-                or addr in self.units
-                or addr in self.unit_names
-            ):
+            if addr is None or addr in keep_addrs:
                 continue
             for ent in er.async_entries_for_device(
                 ent_reg, dev.id, include_disabled_entities=True
             ):
                 ent_reg.async_remove(ent.entity_id)
             dev_reg.async_remove_device(dev.id)
+
+        for reg_entry in list(er.async_entries_for_config_entry(ent_reg, self.entry.entry_id)):
+            addr = self._parse_unit_unique_id(reg_entry.unique_id)
+            if addr is None or addr in keep_addrs:
+                continue
+            ent_reg.async_remove(reg_entry.entity_id)
 
     async def async_stop(self) -> None:
         """Cleanly shut down timers, background tasks, and socket sessions."""
@@ -373,6 +395,8 @@ class ZhongHongHub:
             unit.pending.clear()
             unit.raw_status = None
         self._pending_addrs.clear()
+        self._pending_discovery.clear()
+        self._rejected_bus_addrs.clear()
         self._last_all_payload = None
         try:
             if tasks:
@@ -383,6 +407,8 @@ class ZhongHongHub:
             finally:
                 self._readback_tasks.clear()
                 self._pending_addrs.clear()
+                self._pending_discovery.clear()
+                self._rejected_bus_addrs.clear()
                 self._last_all_payload = None
 
     # -------------------------------------------------------------- subscriptions
@@ -465,7 +491,7 @@ class ZhongHongHub:
         current = asyncio.current_task()
         try:
             elapsed = 0.0
-            for idx, delay in enumerate(self._readback_delays):
+            for delay in self._readback_delays:
                 wait = max(0.0, delay - elapsed)
                 if wait > 0:
                     await asyncio.sleep(wait)
@@ -475,22 +501,40 @@ class ZhongHongHub:
                     return
                 with contextlib.suppress(TimeoutError, ConnectionError, OSError):
                     await self.client.query_unit(*addr)
-                if idx == len(self._readback_delays) - 1:
-                    gap = min(0.15, max(0.02, delay * 0.2))
-                    await asyncio.sleep(gap)
-                    unit = self.units.get(addr)
-                    if (
-                        self._stopped
-                        or not self.client.connected
-                        or unit is None
-                        or not unit.pending
-                    ):
-                        return
-                    with contextlib.suppress(TimeoutError, ConnectionError, OSError):
-                        await self.client.query_all()
+                gap = min(0.18, max(0.02, delay * 0.25))
+                await asyncio.sleep(gap)
+                unit = self.units.get(addr)
+                if (
+                    self._stopped
+                    or not self.client.connected
+                    or unit is None
+                    or not unit.pending
+                ):
+                    return
+                with contextlib.suppress(TimeoutError, ConnectionError, OSError):
+                    await self.client.query_all()
         finally:
             if self._readback_tasks.get(addr) is current:
                 self._readback_tasks.pop(addr, None)
+
+    def _schedule_bus_query(self) -> None:
+        if self._stopped or not self.client.connected:
+            return
+        now = self._clock()
+        if now < self._bus_query_cooldown:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._bus_query_cooldown = now + 2.0
+        task = loop.create_task(self._async_query_bus())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _async_query_bus(self) -> None:
+        with contextlib.suppress(TimeoutError, ConnectionError, OSError):
+            await self.client.query_bus()
 
     def _schedule_fault_query(self) -> None:
         if self._stopped or not self.client.connected:
@@ -531,22 +575,41 @@ class ZhongHongHub:
         p = frame.payload
 
         if frame.control == P.ST_BUS:
+            if len(p) % 3 != 0:
+                return
+            for i in range(0, len(p), 3):
+                if p[i + 2] not in (0x00, P.ONLINE_OK, P.ONLINE_OFF):
+                    return
             self._last_all_payload = None
             seen_addrs: set[tuple[int, int]] = set()
             online_addrs: set[tuple[int, int]] = set()
-            for i in range(0, len(p) - 2, 3):
+            for i in range(0, len(p), 3):
                 addr = (p[i], p[i + 1])
                 online_byte = p[i + 2]
                 seen_addrs.add(addr)
-                online = online_byte != P.ONLINE_OFF
+                online = online_byte == P.ONLINE_OK
                 if online:
                     online_addrs.add(addr)
                 unit = self.units.get(addr)
                 if unit is None:
-                    if online_byte == P.ONLINE_OK:
+                    cached_rec = self._pending_discovery.pop(addr, None)
+                    if online:
                         unit, created = self._ensure_unit(*addr)
                         unit.bus_online = True
                         unit.online = True
+                        if cached_rec is not None:
+                            self._apply_unit_raw(
+                                unit,
+                                cached_rec[2],
+                                cached_rec[3],
+                                cached_rec[4],
+                                cached_rec[5],
+                                cached_rec[6],
+                                cached_rec[7],
+                                cached_rec[8],
+                            )
+                            if unit.online:
+                                unit.raw_status = cached_rec
                         if created:
                             new_addrs.append(addr)
                 else:
@@ -557,9 +620,28 @@ class ZhongHongHub:
                         self._notify_state(addr)
 
             if seen_addrs:
+                self._bus_known = True
+                if online_addrs != self._bus_addrs:
+                    self._rejected_bus_addrs.clear()
                 self._bus_addrs = set(online_addrs)
-                for addr, unit in self.units.items():
-                    if addr not in seen_addrs:
+                for pend_addr in list(self._pending_discovery):
+                    if pend_addr not in online_addrs:
+                        self._pending_discovery.pop(pend_addr, None)
+                        if len(self._rejected_bus_addrs) < 256:
+                            self._rejected_bus_addrs.add(pend_addr)
+                for addr, unit in list(self.units.items()):
+                    if (
+                        addr not in online_addrs
+                        and unit.bus_online is None
+                        and addr not in self.unit_names
+                    ):
+                        if unit.expire_timer is not None:
+                            unit.expire_timer.cancel()
+                            unit.expire_timer = None
+                        self._cancel_readback(addr)
+                        self._pending_addrs.discard(addr)
+                        self.units.pop(addr, None)
+                    elif addr not in seen_addrs:
                         unit.bus_online = False
                         if unit.online:
                             unit.online = False
@@ -580,6 +662,7 @@ class ZhongHongHub:
 
         elif frame.control in (P.ST_ONE, P.ST_SOME, P.ST_ALL):
             need_fault_query = False
+            need_bus_query = False
             for i in range(0, len(p) - 9, 10):
                 addr = (p[i], p[i + 1])
                 raw_power = p[i + 2]
@@ -598,17 +681,24 @@ class ZhongHongHub:
                     and p.startswith(unit.raw_status, i)
                 ):
                     continue
-                if (
-                    unit is None
-                    and addr not in self._bus_addrs
-                    and addr not in self.unit_names
-                    and not (
-                        P.TEMP_MIN <= p[i + 3] <= P.TEMP_MAX
+                if unit is None:
+                    room_raw = p[i + 6]
+                    room_s = room_raw - 256 if room_raw >= 0x80 else room_raw
+                    valid_fields = (
+                        raw_power in (0x00, 0x01, 0x03)
+                        and P.TEMP_MIN <= p[i + 3] <= P.TEMP_MAX
                         and p[i + 4] in P.MODES
                         and p[i + 5] in P.FANS
+                        and -40 <= room_s <= 100
                     )
-                ):
-                    continue
+                    if not valid_fields:
+                        continue
+                    if not (frame.control == P.ST_ALL and not self._bus_known):
+                        if addr not in self._rejected_bus_addrs:
+                            if len(self._pending_discovery) < 16:
+                                self._pending_discovery[addr] = p[i : i + 9]
+                            need_bus_query = True
+                        continue
 
                 rec = p[i : i + 9]
                 if unit is None:
@@ -643,12 +733,15 @@ class ZhongHongHub:
                 elif changed:
                     self._notify_state(addr)
 
+            if need_bus_query:
+                self._schedule_bus_query()
             if need_fault_query:
                 self._schedule_fault_query()
             self._last_all_payload = (
                 p if frame.control == P.ST_ALL and not self._pending_addrs else None
             )
-            self.initial_sync.set()
+            if frame.control == P.ST_ALL or self.units or new_addrs:
+                self.initial_sync.set()
 
         for addr in new_addrs:
             self._notify_new_unit(addr)

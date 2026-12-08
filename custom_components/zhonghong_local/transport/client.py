@@ -173,7 +173,7 @@ class GatewayConfig:
     gateway_addr: int = DEFAULT_GATEWAY_ADDR
     connect_timeout: float = 5.0
     poll_interval: float = 1.0
-    probe_interval: float = 15.0
+    probe_interval: float = 3.0
     probe_timeout: float = 5.0
     max_probe_failures: int = 3
     ack_timeout: float = 3.0
@@ -421,6 +421,9 @@ class _GatewaySession:
 
     async def query_all(self) -> None:
         await self._send_frame(P.query_all(self.active_gateway))
+
+    async def query_bus(self) -> None:
+        await self._send_frame(P.query_bus(self.active_gateway))
 
     async def query_unit(self, outdoor: int, indoor: int) -> None:
         await self._send_frame(P.query_one(self.active_gateway, outdoor, indoor))
@@ -718,9 +721,11 @@ class ZhongHongTcpClient(_GatewaySession):
     _echo_timeout_msg = "ZhongHong gateway did not echo TCP command"
 
     __slots__ = (
+        "_got_all",
+        "_got_bus",
         "_got_frame",
-        "_got_status",
         "_last_sync_at",
+        "_last_tx_ts",
         "_open",
         "_reader",
         "_rx",
@@ -751,11 +756,13 @@ class ZhongHongTcpClient(_GatewaySession):
         self._open = open_connection or asyncio.open_connection
         self._write_lock = asyncio.Lock()
         self._got_frame = asyncio.Event()
-        self._got_status = asyncio.Event()
+        self._got_bus = asyncio.Event()
+        self._got_all = asyncio.Event()
         self._rx = asyncio.Event()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._last_sync_at: float = 0.0
+        self._last_tx_ts: float | None = None
         self.decoder = P.FrameReader(None)
 
     async def _close_with(self, err: str) -> None:
@@ -772,12 +779,22 @@ class ZhongHongTcpClient(_GatewaySession):
             writer = self._writer
             if writer is None:
                 raise ConnectionError(self._not_connected_msg)
+            if self._last_tx_ts is not None and self.cfg.min_command_gap > 0:
+                tx_gap = min(0.08, self.cfg.min_command_gap) - (
+                    self._clock() - self._last_tx_ts
+                )
+                if tx_gap > 0:
+                    await asyncio.sleep(tx_gap)
+                    writer = self._writer
+                    if writer is None:
+                        raise ConnectionError(self._not_connected_msg)
             if clear_rx:
                 self._rx.clear()
             t0 = self._clock()
             writer.write(data)
             async with asyncio.timeout(self.cfg.ack_timeout):
                 await writer.drain()
+            self._last_tx_ts = self._clock()
             return t0
 
     async def _send_frame(self, data: bytes) -> float:
@@ -799,10 +816,12 @@ class ZhongHongTcpClient(_GatewaySession):
             P.DEFAULT_TCP_GATEWAY_ADDR if cfg.gateway_addr == 0 else cfg.gateway_addr
         )
         self._got_frame.clear()
-        self._got_status.clear()
+        self._got_bus.clear()
+        self._got_all.clear()
         self._rx.clear()
         self._last_cmd_ts = None
-        self._last_sync_at = self._clock()
+        self._last_tx_ts = None
+        self._last_sync_at = 0.0
         self.sessions += 1
         self.probe_failures = 0
         self.last_rx = self._clock()
@@ -816,14 +835,14 @@ class ZhongHongTcpClient(_GatewaySession):
         try:
             await self._write(P.query_bus(self.active_gateway))
             with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(min(2.5, cfg.connect_timeout * 0.40)):
-                    await self._got_frame.wait()
+                async with asyncio.timeout(min(2.0, cfg.connect_timeout * 0.35)):
+                    await self._got_bus.wait()
             if not reader_task.done():
-                if self._got_frame.is_set():
+                if self._got_bus.is_set() or self._got_frame.is_set():
                     await self._write(P.query_all(self.active_gateway))
                     with contextlib.suppress(TimeoutError):
-                        async with asyncio.timeout(min(2.5, cfg.connect_timeout * 0.45)):
-                            await self._got_status.wait()
+                        async with asyncio.timeout(min(2.0, cfg.connect_timeout * 0.40)):
+                            await self._got_all.wait()
                 else:
                     await self._write(P.query_all(self.active_gateway))
                     with contextlib.suppress(TimeoutError):
@@ -834,15 +853,15 @@ class ZhongHongTcpClient(_GatewaySession):
                         await self._write(P.query_bus(alt))
                         with contextlib.suppress(TimeoutError):
                             async with asyncio.timeout(min(1.0, cfg.connect_timeout * 0.15)):
-                                await self._got_frame.wait()
-                        if not reader_task.done() and not self._got_status.is_set():
+                                await self._got_bus.wait()
+                        if not reader_task.done() and not self._got_all.is_set():
                             gw_target = (
                                 self.active_gateway if self._got_frame.is_set() else alt
                             )
                             await self._write(P.query_all(gw_target))
                             with contextlib.suppress(TimeoutError):
                                 async with asyncio.timeout(min(1.5, cfg.connect_timeout * 0.20)):
-                                    await self._got_status.wait()
+                                    await self._got_all.wait()
 
             probe_task = asyncio.ensure_future(self._probe_loop())
             done, _ = await asyncio.wait(
@@ -887,9 +906,10 @@ class ZhongHongTcpClient(_GatewaySession):
                 self._got_frame.set()
                 if self.decoder.gateway is None:
                     self.decoder.gateway = frame.gateway
-                if frame.control in (P.ST_ALL, P.ST_ONE, P.ST_SOME):
-                    self._got_status.set()
-                if frame.control == P.ST_ALL:
+                if frame.control == P.ST_BUS:
+                    self._got_bus.set()
+                elif frame.control == P.ST_ALL:
+                    self._got_all.set()
                     self._last_sync_at = self._clock()
             elif self.decoder.gateway is not None:
                 self._got_frame.set()
@@ -902,6 +922,11 @@ class ZhongHongTcpClient(_GatewaySession):
             if since_sync < cfg.probe_interval:
                 await asyncio.sleep(cfg.probe_interval - since_sync)
                 continue
+            if self._last_cmd_ts is not None:
+                cmd_idle = self._clock() - self._last_cmd_ts
+                if cmd_idle < 0.35:
+                    await asyncio.sleep(0.35 - cmd_idle)
+                    continue
             sent = self._clock()
             self._last_sync_at = sent
             self.probes += 1

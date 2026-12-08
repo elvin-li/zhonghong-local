@@ -169,15 +169,33 @@ async def test_tcp_push_live_discovery_write_revert_and_grace(hass) -> None:
         assert hub.client.active_gateway == 1
         assert fake.max_live == 1
 
-        # Unsolicited push discovers brand-new indoor unit 2-5
-        await fake.push(status_frame(1, P.ST_ONE, [FakeUnit(2, 5, on=1, room=23)]))
+        # Phantom ST_ONE frame not present in authoritative ST_BUS must never create a unit
+        await fake.push(
+            status_frame(
+                1,
+                P.ST_ONE,
+                [FakeUnit(9, 9, on=0, target=26, mode=P.MODE_COOL, fan=0x02, room=18)],
+            )
+        )
+        await wait_until(lambda: (9, 9) in hub._rejected_bus_addrs)
+        assert (9, 9) not in hub.units
+        assert (9, 9) not in discovered
+
+        # Unsolicited push for a real unit present on ST_BUS discovers indoor unit 2-5
+        u25 = FakeUnit(2, 5, on=1, room=23)
+        fake.units[(2, 5)] = u25
+        await fake.push(status_frame(1, P.ST_ONE, [u25]))
         await wait_until(lambda: (2, 5) in discovered)
         assert hub.units[(2, 5)].room_temp == 23.0
 
         # Brief TCP drop within offline_grace does NOT mark unit offline
+        prev_all = len(fake.requests(P.FN_STATUS, P.ST_ALL))
         await fake.drop()
         await wait_until(
-            lambda: hub.client.sessions >= 2 and hub.connected, timeout=2.0
+            lambda: hub.client.sessions >= 2
+            and hub.connected
+            and len(fake.requests(P.FN_STATUS, P.ST_ALL)) > prev_all,
+            timeout=2.0,
         )
         assert hub.units[(1, 1)].online is True
 
@@ -252,6 +270,7 @@ async def test_signed_int8_room_temp_and_fault_sentinels(hass) -> None:
         },
     )
     hub = ZhongHongHub(hass, entry)
+    hub._ensure_unit(1, 1)
 
     def _push_room(raw_room: int) -> None:
         raw = status_frame(
@@ -446,8 +465,29 @@ async def test_haif_hi32_real_capture_ignores_offline_slot_and_prunes_orphans(ha
     for frame in P.FrameReader(None).feed(capture):
         hub._on_frame(frame)
 
+    # Subsequent phantom ST_ONE frames reusing valid-looking scratch bytes (0x00/0x01) must be ignored
+    for phantom in (
+        FakeUnit(1, 2, on=0, target=26, mode=P.MODE_COOL, fan=0x02, room=18),
+        FakeUnit(2, 1, on=1, target=26, mode=P.MODE_COOL, fan=0x02, room=18),
+    ):
+        for frame in P.FrameReader(1).feed(status_frame(1, P.ST_ONE, [phantom])):
+            hub._on_frame(frame)
+
+    # Phantom units appearing in pre-bus ST_ALL must also be evicted when ST_BUS confirms absence
+    hub._bus_known = False
+    hub._on_frame(
+        P.FrameReader(1).feed(
+            status_frame(1, P.ST_ALL, [FakeUnit(3, 8, on=0, target=26, mode=P.MODE_COOL, fan=0x02, room=18)])
+        )[0]
+    )
+    assert (3, 8) in hub.units
+    hub._on_frame(P.FrameReader(1).feed(capture)[0])
+
     assert sorted(hub.units) == [(0, 0), (0, 1), (0, 2), (0, 3)]
     assert (1, 1) not in hub.units
+    assert (1, 2) not in hub.units
+    assert (2, 1) not in hub.units
+    assert (3, 8) not in hub.units
     assert dev_reg.async_get(d11.id) is None
     assert ent_reg.async_get("climate.kong_diao_1_1") is None
     assert ent_reg.async_get("climate.ac_1_1") is None
@@ -530,5 +570,52 @@ async def test_tcp_periodic_sync_not_starved_by_heartbeats(hass) -> None:
         hb_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await hb_task
+        await hub.async_stop()
+        await fake.stop()
+
+
+async def test_tcp_pre_bus_unsolicited_st_one_waits_for_bus_and_st_all(hass) -> None:
+    fake = await FakeTcpGateway(
+        [FakeUnit(0, 0, on=1, target=25, mode=P.MODE_COOL, fan=0x02, room=24)],
+        gw=1,
+        strict_gw=True,
+    ).start()
+    fake.answer_bus = False
+    fake.answer_queries = False
+
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong PreBus",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_TCP,
+            CONF_PORT: fake.port,
+            CONF_GATEWAY_ADDR: 1,
+        },
+    )
+    hub = ZhongHongHub(hass, entry)
+    hub.cfg.connect_timeout = 1.0
+    hub.cfg.probe_interval = 0.08
+    await hub.async_start(initial_wait=0.05)
+    try:
+        await wait_until(lambda: fake.live == 1)
+        # Unsolicited ST_ONE arriving before ST_BUS must not unblock handshake or spawn phantom unit
+        await fake.push(
+            status_frame(
+                1,
+                P.ST_ONE,
+                [FakeUnit(4, 4, on=0, target=26, mode=P.MODE_COOL, fan=0x02, room=18)],
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert (4, 4) not in hub.units
+        assert not hub.initial_sync.is_set()
+
+        fake.answer_bus = True
+        fake.answer_queries = True
+        await wait_until(lambda: hub.initial_sync.is_set() and sorted(hub.units) == [(0, 0)])
+        assert (4, 4) not in hub.units
+        assert hub.units[(0, 0)].room_temp == 24.0
+    finally:
         await hub.async_stop()
         await fake.stop()

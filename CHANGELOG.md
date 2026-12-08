@@ -2,6 +2,12 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.8] - 2026-12-08
+
+### Fixed
+- **Strict `ST_BUS` Gate Against Phantom Indoor Units (`HAIF-Hi32` TCP `:9999`)**: Require an authoritative `0x50/0x02` (`ST_BUS`, strict `0x01` online byte) bus confirmation before registering any unit seen in `ST_ONE` / `ST_SOME` / post-bus `ST_ALL` frames so unpopulated RS-485 slots carrying reused scratch bytes (`0x00`/`0x01`) can never spawn phantom `AC X-Y` entities, and purge pre-bus phantoms plus orphaned entities when `ST_BUS` arrives.
+- **5x Faster TCP Status Sync & Post-Write Readback**: Lower default TCP periodic sync (`probe_interval`) from `15.0 s` to `3.0 s`, split `ST_BUS` / `ST_ALL` handshake waits in `ZhongHongTcpClient` with single-frame TCP transmit pacing, and accelerate post-write readback to `+0.7 s / +2.2 s` with a full `query_all` check on every step.
+
 ## [0.1.7] - 2026-12-08
 
 ### Changed
