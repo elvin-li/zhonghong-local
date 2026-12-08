@@ -1,7 +1,7 @@
 [project]
 name = "zhonghong-local"
 version = "0.1.6"
-description = "Zero-dependency <1ms local UDP/TCP Home Assistant integration for ZhongHong (中弘/中宏) VRF central air conditioning"
+description = "Local-first <1ms UDP/TCP Home Assistant integration for ZhongHong VRF central AC (zero deps, B17/HAIF-Hi32)"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { file = "LICENSE" }
