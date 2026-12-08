@@ -1,8 +1,9 @@
-"""Constants and naming helpers for the ZhongHong Local VRF integration."""
+"""Constants, config merging, and unit naming helpers for ZhongHong Local VRF."""
 from __future__ import annotations
 
-from collections.abc import Mapping
 import re
+from collections.abc import Mapping
+from typing import Any
 
 from .transport import protocol as P
 
@@ -25,8 +26,8 @@ DEFAULT_PORT = P.DEFAULT_PORT
 DEFAULT_GATEWAY_ADDR = P.DEFAULT_GATEWAY_ADDR
 
 MANUFACTURER = "ZhongHong (中弘)"
-GATEWAY_MODEL_UDP = "VRF Local Gateway (UDP 43708)"
-GATEWAY_MODEL_TCP = "VRF Local Gateway (TCP 9999)"
+GATEWAY_MODEL_UDP = f"VRF Local Gateway (UDP {DEFAULT_UDP_PORT})"
+GATEWAY_MODEL_TCP = f"VRF Local Gateway (TCP {DEFAULT_TCP_PORT})"
 UNIT_MODEL = "VRF Indoor Unit"
 
 CLIMATE_TRANSLATION_KEY = "zhonghong_vrf"
@@ -44,15 +45,12 @@ FAN_MODES: list[str] = list(P.FANS.values())
 
 RAW_TO_FAN_MODE: dict[int, str] = dict(P.FANS)
 
-FAN_MODE_TO_RAW: dict[str, int] = {name: raw for raw, name in P.FANS.items()} | {
+FAN_MODE_TO_RAW: dict[str, int] = {
+    **{name: raw for raw, name in P.FANS.items()},
     FAN_DIFFUSE: 0x06,
 }
 
-_GENERIC_NAME_RE: re.Pattern[str] | None = None
-_EMBEDDED_ADDR_RE: re.Pattern[str] | None = None
-_SPLIT_MAPPING_RE: re.Pattern[str] | None = None
-
-_HVAC_SUFFIXES: tuple[str, ...] = (
+_HVAC_SUFFIXES_CJK: tuple[str, ...] = (
     "中央空调室内机",
     "空调室内机",
     "中央空调",
@@ -63,6 +61,8 @@ _HVAC_SUFFIXES: tuple[str, ...] = (
     "新风机",
     "空调",
     "内机",
+)
+_HVAC_SUFFIXES_ASCII: tuple[str, ...] = (
     "air conditioner",
     "indoor unit",
     "fan coil",
@@ -72,119 +72,104 @@ _HVAC_SUFFIXES: tuple[str, ...] = (
     "ac",
 )
 
-_ADDR_LINE_RE: re.Pattern[str] | None = None
+_GENERIC_NAME_RE = re.compile(
+    r"^(?:空调|中央空调|室内机|内机|indoor\s*unit|unit|vrf|hvac|ac)?[\s\-_#:：]*\d+[\-_.]\d+$",
+    re.IGNORECASE,
+)
+_EMBEDDED_ADDR_RE = re.compile(r"\d+\s*[-_.]\s*\d+")
+_SPLIT_MAPPING_RE = re.compile(r"[\r\n,;；，]+")
+_ADDR_LINE_RE = re.compile(r"^(\d{1,3})\s*[-_.]\s*(\d{1,3})\s*[=:：]\s*(.+)$")
 
 
-def _generic_name_re() -> re.Pattern[str]:
-    global _GENERIC_NAME_RE
-    if _GENERIC_NAME_RE is None:
-        _GENERIC_NAME_RE = re.compile(
-            r"^(?:空调|中央空调|室内机|内机|indoor\s*unit|unit|vrf|hvac|ac)?[\s\-_#:：]*\d+[\-_.]\d+$",
-            re.IGNORECASE,
-        )
-    return _GENERIC_NAME_RE
-
-
-def _embedded_addr_re() -> re.Pattern[str]:
-    global _EMBEDDED_ADDR_RE
-    if _EMBEDDED_ADDR_RE is None:
-        _EMBEDDED_ADDR_RE = re.compile(r"\d+\s*[-_.]\s*\d+")
-    return _EMBEDDED_ADDR_RE
-
-
-def _split_mapping_re() -> re.Pattern[str]:
-    global _SPLIT_MAPPING_RE
-    if _SPLIT_MAPPING_RE is None:
-        _SPLIT_MAPPING_RE = re.compile(r"[\r\n,;；，]+")
-    return _SPLIT_MAPPING_RE
-
-
-def _addr_line_re() -> re.Pattern[str]:
-    global _ADDR_LINE_RE
-    if _ADDR_LINE_RE is None:
-        _ADDR_LINE_RE = re.compile(
-            r"^\s*(\d{1,3})\s*[-_.]\s*(\d{1,3})\s*[=:：]\s*(.+?)\s*$"
-        )
-    return _ADDR_LINE_RE
+def merged_entry_config(entry: Any) -> Mapping[str, Any]:
+    """Return merged config entry data and options (options override data)."""
+    return {**entry.data, **entry.options} if entry.options else entry.data
 
 
 def default_unit_name(outdoor: int, indoor: int) -> str:
-    """Return the default display name for an unmapped indoor unit."""
+    """Return default display name for an unmapped indoor unit."""
     return f"AC {outdoor}-{indoor}"
 
 
 def infer_suggested_area(name: str | None) -> str | None:
-    """Infer a Home Assistant suggested_area from an indoor unit name.
-
-    Examples:
-        "餐厅空调" -> "餐厅"
-        "主卧中央空调" -> "主卧"
-        "Living Room AC" -> "Living Room"
-        "AC 1-1" -> None
-    """
+    """Infer suggested Home Assistant area from an indoor unit name."""
     if not name:
         return None
     cleaned = name.strip()
     if not cleaned:
         return None
-    if cleaned.startswith(("AC ", "空调 ")):
-        tail = cleaned[3:]
-        dash = tail.find("-")
-        if dash > 0 and tail[:dash].isdigit() and tail[dash + 1 :].isdigit():
+    if cleaned[-1].isdigit():
+        if cleaned.startswith(("AC ", "空调 ")):
+            tail = cleaned[3:]
+            dash = tail.find("-")
+            if dash > 0 and tail[:dash].isdigit() and tail[dash + 1 :].isdigit():
+                return None
+        if _GENERIC_NAME_RE.match(cleaned):
             return None
-    generic_re = _generic_name_re()
-    if generic_re.match(cleaned):
+
+    matched_len = 0
+    if cleaned[-1].isascii():
+        lower = cleaned.lower()
+        if lower.endswith(_HVAC_SUFFIXES_ASCII):
+            for suffix in _HVAC_SUFFIXES_ASCII:
+                if lower.endswith(suffix):
+                    matched_len = len(suffix)
+                    break
+    elif cleaned.endswith(_HVAC_SUFFIXES_CJK):
+        for suffix in _HVAC_SUFFIXES_CJK:
+            if cleaned.endswith(suffix):
+                matched_len = len(suffix)
+                break
+
+    if matched_len:
+        prefix = cleaned[:-matched_len].strip(" -_/:：·")
+        if prefix and not prefix.isdigit() and (
+            not prefix[-1].isdigit() or not _GENERIC_NAME_RE.match(prefix)
+        ):
+            return prefix
         return None
 
-    lower = cleaned.lower()
-    for suffix in _HVAC_SUFFIXES:
-        if lower.endswith(suffix):
-            prefix = cleaned[: len(cleaned) - len(suffix)].strip(" -_/:：·")
-            if prefix and not prefix.isdigit() and not generic_re.match(prefix):
-                return prefix
-            return None
-
-    if not _embedded_addr_re().search(cleaned):
+    if not _EMBEDDED_ADDR_RE.search(cleaned):
         return cleaned
     return None
 
 
 def parse_unit_names(raw: str | Mapping[str, str] | None) -> dict[tuple[int, int], str]:
-    """Parse optional multiline/comma-separated ``outdoor-indoor=Name`` mappings.
-
-    Raises ValueError when any non-empty, non-comment entry is malformed.
-    """
-    if raw is None or raw == "":
+    """Parse unit-name mapping or delimited ``outdoor-indoor=Name`` text into ``{(out, in): name}``."""
+    if not raw:
         return {}
-    if isinstance(raw, Mapping):
-        out_map: dict[tuple[int, int], str] = {}
-        for k, v in raw.items():
-            label = str(v).strip()
-            if not label:
-                continue
-            out_map.update(parse_unit_names(f"{k}={label}"))
-        return out_map
+    text = (
+        "\n".join(
+            f"{k}={label}"
+            for k, v in raw.items()
+            if (label := str(v).strip())
+        )
+        if isinstance(raw, Mapping)
+        else str(raw)
+    )
+    if not text:
+        return {}
 
     result: dict[tuple[int, int], str] = {}
-    addr_re = _addr_line_re()
-    for chunk in _split_mapping_re().split(str(raw)):
+    for chunk in _SPLIT_MAPPING_RE.split(text):
         line = chunk.strip()
         if not line or line.startswith("#"):
             continue
-        match = addr_re.match(line)
+        match = _ADDR_LINE_RE.match(line)
         if not match:
             raise ValueError(f"Invalid unit mapping entry: {line!r}")
         outdoor = int(match.group(1))
         indoor = int(match.group(2))
-        unit_label = match.group(3).strip()
-        if not (0 <= outdoor <= 255 and 0 <= indoor <= 255) or not unit_label:
+        if outdoor > 255 or indoor > 255:
             raise ValueError(f"Unit address out of range (0..255): {line!r}")
-        result[(outdoor, indoor)] = unit_label
+        result[(outdoor, indoor)] = match.group(3)
     return result
 
 
 def format_unit_names(mapping: Mapping[tuple[int, int], str]) -> str:
-    """Serialize ``{(outdoor, indoor): name}`` back into sorted ``1-1=Name`` lines."""
+    """Format non-empty ``{(outdoor, indoor): name}`` entries as sorted ``out-in=Name`` lines."""
+    if not mapping:
+        return ""
     return "\n".join(
         f"{out}-{ind}={label}"
         for (out, ind), label in sorted(mapping.items())

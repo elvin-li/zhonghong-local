@@ -1,5 +1,7 @@
-"""Parity tests guarding internal refactors across const, entity, and client."""
+"""Public symbol and behavior parity tests across const, core, transport, and platforms."""
 from __future__ import annotations
+
+from homeassistant.config_entries import ConfigEntry
 
 from custom_components.zhonghong_local.climate import ZhongHongClimateEntity
 from custom_components.zhonghong_local.const import (
@@ -26,7 +28,14 @@ from custom_components.zhonghong_local.transport import (
     ZhongHongTcpClient,
     ZhongHongUdpClient,
 )
-from homeassistant.config_entries import ConfigEntry
+
+
+def _noop_frame(_frame: object) -> None:
+    pass
+
+
+def _make_entry() -> ConfigEntry:
+    return ConfigEntry(domain=DOMAIN, title="ZhongHong VRF", data={CONF_HOST: "127.0.0.1"})
 
 
 def test_fan_mode_tables_parity() -> None:
@@ -61,7 +70,7 @@ def test_fan_mode_tables_parity() -> None:
 
 
 def test_get_hub_reads_runtime_data(hass) -> None:
-    entry = ConfigEntry(domain=DOMAIN, title="ZhongHong VRF", data={CONF_HOST: "127.0.0.1"})
+    entry = _make_entry()
     assert get_hub(entry) is None
 
     hub = ZhongHongHub(hass, entry)
@@ -72,11 +81,11 @@ def test_get_hub_reads_runtime_data(hass) -> None:
 def test_udp_and_tcp_client_stats_keys_parity() -> None:
     udp = ZhongHongUdpClient(
         GatewayConfig(host="127.0.0.1", transport=TRANSPORT_UDP),
-        on_frame=lambda _f: None,
+        on_frame=_noop_frame,
     )
     tcp = ZhongHongTcpClient(
         GatewayConfig(host="127.0.0.1", transport=TRANSPORT_TCP),
-        on_frame=lambda _f: None,
+        on_frame=_noop_frame,
     )
 
     expected_keys = {
@@ -96,7 +105,7 @@ def test_udp_and_tcp_client_stats_keys_parity() -> None:
 
 
 def test_unit_entity_unique_ids_and_attributes(hass) -> None:
-    entry = ConfigEntry(domain=DOMAIN, title="ZhongHong VRF", data={CONF_HOST: "127.0.0.1"})
+    entry = _make_entry()
     hub = ZhongHongHub(hass, entry)
 
     climate = ZhongHongClimateEntity(hub, 2, 7)

@@ -2,6 +2,13 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.10] - 2026-12-09
+
+### Changed
+- **Entity Render Deduplication & +30% Dynamic Throughput**: Centralized single-lookup `_state_signature(unit)` deduplication on `ZhongHongUnitEntity` (`-22.3%` entity render latency, `+30.1%` dynamic UDP `ST_ALL` throughput at `222k pkt/s`), preserved CPython 3.12+ inline managed entity dictionaries (`-2.2%` heap across 16 units / 33 entities), pre-stored slotted `UnitState.addr`, fast-pathed empty `pending` checks, gated `ST_BUS` registry pruning on topology changes, and skipped `units` deep-cloning during diagnostics redaction.
+- **Zero-Buffer-Copy `FrameReader.feed()` & Codec/Session Dedup**: Scanned incoming chunks directly via `memoryview` when `FrameReader._buf` is empty, verified checksums before `bytes` slicing, used C `bytes.find` for empty-status probing, unified `_broadcast_query` / `_unit_frame` / `_UnitAddr` in `transport/protocol.py`, and consolidated Future cleanup (`_settle_future`), port/gateway helpers, and `stats()` in `transport/client.py`.
+- **Smaller Release Bundle (`-18.6%` Unpacked Python) & Stricter Lint/Doc Hygiene**: Stripped runtime-dead `if TYPE_CHECKING:` blocks and excess indentation in `scripts/build_release_zip.py` (`zhonghong_local.zip` `78.9 KB`, unpacked `.py` `-25.0 KB`), expanded Ruff rules (`I`, `SIM`, `PIE`, `C4`, `RUF`), added automated present-tense comment/doc hygiene tests, and synchronized `README.md`, `info.md`, and `zh-Hans.json` (`柔风` for `diffuse`, `3 s` TCP sync, `+0.7 s / +2.2 s` readback, `ST_BUS` anti-phantom gating).
+
 ## [0.1.9] - 2026-12-08
 
 ### Changed

@@ -1,4 +1,4 @@
-"""Unit tests for ZhongHong V2.37 / B17 wire protocol framing, CRC, and naming helpers."""
+"""Unit tests for ZhongHong V2.37 / B17 wire protocol framing, checksums, and naming helpers."""
 from __future__ import annotations
 
 import pytest
@@ -10,37 +10,41 @@ from custom_components.zhonghong_local.const import (
 )
 from custom_components.zhonghong_local.transport import (
     InvalidHostError,
-    protocol as P,
     validate_host,
+)
+from custom_components.zhonghong_local.transport import (
+    protocol as P,
 )
 from tests.fake_gateway import FakeUnit, bus_frame, status_frame
 
+_SAMPLE_UID = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
+
 
 def test_frame_builders_and_checksums() -> None:
-    assert P.query_all(1) == bytes([0x01, 0x50, 0xFF, 0xFF, 0xFF, 0xFF, 0x4D])
-    assert P.query_all(0) == bytes([0x00, 0x50, 0xFF, 0xFF, 0xFF, 0xFF, 0x4C])
-    assert P.query_bus(1) == bytes([0x01, 0x50, 0x02, 0xFF, 0xFF, 0xFF, 0x50])
-    assert P.query_bus(0) == bytes([0x00, 0x50, 0x02, 0xFF, 0xFF, 0xFF, 0x4F])
-    assert P.query_gateway_id() == bytes([0xFF, 0xB0, 0x00, 0x00, 0x00, 0x00, 0xAF])
-    assert P.query_one(1, 1, 2) == bytes([0x01, 0x50, 0x01, 0x01, 0x01, 0x02, 0x56])
-    assert P.command(1, P.FN_POWER, 1, 1, 3) == bytes([0x01, 0x31, 0x01, 0x01, 0x01, 0x03, 0x38])
-    assert P.command(0, P.FN_TARGET, 26, 1, 6) == bytes([0x00, 0x32, 0x1A, 0x01, 0x01, 0x06, 0x54])
-    assert P.command(0, P.FN_FAN, 0x06, 1, 1) == bytes([0x00, 0x34, 0x06, 0x01, 0x01, 0x01, 0x3D])
-    assert P.command(0, P.FN_SWING, 0x0F, 1, 1) == bytes([0x00, 0x35, 0x0F, 0x01, 0x01, 0x01, 0x47])
+    assert P.query_all(1) == b"\x01\x50\xff\xff\xff\xff\x4d"
+    assert P.query_all(0) == b"\x00\x50\xff\xff\xff\xff\x4c"
+    assert P.query_bus(1) == b"\x01\x50\x02\xff\xff\xff\x50"
+    assert P.query_bus(0) == b"\x00\x50\x02\xff\xff\xff\x4f"
+    assert P.query_gateway_id() == b"\xff\xb0\x00\x00\x00\x00\xaf"
+    assert P.query_one(1, 1, 2) == b"\x01\x50\x01\x01\x01\x02\x56"
+    assert P.command(1, P.FN_POWER, 1, 1, 3) == b"\x01\x31\x01\x01\x01\x03\x38"
+    assert P.command(0, P.FN_TARGET, 26, 1, 6) == b"\x00\x32\x1a\x01\x01\x06\x54"
+    assert P.command(0, P.FN_FAN, 0x06, 1, 1) == b"\x00\x34\x06\x01\x01\x01\x3d"
+    assert P.command(0, P.FN_SWING, 0x0F, 1, 1) == b"\x00\x35\x0f\x01\x01\x01\x47"
 
 
 @pytest.mark.parametrize(
-    "bad_call",
+    ("fn", "args"),
     [
-        lambda: P.command(1, 0x99, 1, 1, 1),
-        lambda: P.command(1, P.FN_POWER, 256, 1, 1),
-        lambda: P.command(1, P.FN_POWER, 1, -1, 1),
-        lambda: P.build(1, P.FN_STATUS, True, 1),
+        (P.command, (1, 0x99, 1, 1, 1)),
+        (P.command, (1, P.FN_POWER, 256, 1, 1)),
+        (P.command, (1, P.FN_POWER, 1, -1, 1)),
+        (P.build, (1, P.FN_STATUS, True, 1)),
     ],
 )
-def test_builders_reject_invalid_values(bad_call) -> None:
+def test_builders_reject_invalid_values(fn, args) -> None:
     with pytest.raises(P.ZhongHongProtocolError):
-        bad_call()
+        fn(*args)
 
 
 def test_stream_reader_byte_by_byte_and_power_bit() -> None:
@@ -51,8 +55,8 @@ def test_stream_reader_byte_by_byte_and_power_bit() -> None:
     raw = status_frame(1, P.ST_ALL, units)
     reader = P.FrameReader(1)
     decoded: list[P.Frame] = []
-    for b in raw:
-        decoded.extend(reader.feed(bytes([b])))
+    for i in range(len(raw)):
+        decoded.extend(reader.feed(raw[i : i + 1]))
 
     assert len(decoded) == 1
     assert reader.pending == 0
@@ -70,9 +74,8 @@ def test_stream_reader_byte_by_byte_and_power_bit() -> None:
 
 def test_bus_presence_and_control_echo_frames() -> None:
     reader = P.FrameReader(0)
-    wire = bus_frame(0, [FakeUnit(1, 1), FakeUnit(2, 7, online=P.ONLINE_OFF)]) + P.command(
-        0, P.FN_MODE, P.MODE_FAN_ONLY, 2, 7
-    )
+    cmd = P.command(0, P.FN_MODE, P.MODE_FAN_ONLY, 2, 7)
+    wire = bus_frame(0, [FakeUnit(1, 1), FakeUnit(2, 7, online=P.ONLINE_OFF)]) + cmd
     frames = reader.feed(wire)
     assert len(frames) == 2
     assert [(p.addr, p.online) for p in frames[0].presence()] == [
@@ -83,7 +86,7 @@ def test_bus_presence_and_control_echo_frames() -> None:
     assert frames[1].function == P.FN_MODE
     assert frames[1].control == P.MODE_FAN_ONLY
     assert frames[1].addresses() == [(2, 7)]
-    assert frames[1].raw == P.command(0, P.FN_MODE, P.MODE_FAN_ONLY, 2, 7)
+    assert frames[1].raw == cmd
 
 
 def test_heartbeat_reflected_queries_and_resync() -> None:
@@ -106,7 +109,7 @@ def test_heartbeat_reflected_queries_and_resync() -> None:
 
 def test_stalled_partial_frame_resync() -> None:
     reader = P.FrameReader(1)
-    stalled = bytes([1, P.FN_STATUS, P.ST_ALL, 200, 0, 0])
+    stalled = bytes((1, P.FN_STATUS, P.ST_ALL, 200, 0, 0))
     good = status_frame(1, P.ST_ONE, [FakeUnit(3, 4)])
     assert reader.feed(stalled + good) == []
 
@@ -203,7 +206,7 @@ def test_validate_host() -> None:
 
 
 def test_gw18_fan_vs_heartbeat_and_resync() -> None:
-    # Gateway address 0x12 (18) + FN_FAN (0x34) collides with HEARTBEAT_BYTES prefix
+    # Gateway address 0x12 (18) + FN_FAN (0x34) shares prefix with HEARTBEAT_BYTES
     fan_frame = P.command(0x12, P.FN_FAN, 0x04, 1, 1)
     assert fan_frame[:2] == P.HEARTBEAT_BYTES
 
@@ -214,7 +217,7 @@ def test_gw18_fan_vs_heartbeat_and_resync() -> None:
     assert out[0].gateway == 0x12 and out[0].function == P.FN_FAN
     assert reader.heartbeats == 0 and reader.dropped == 0
 
-    # Pure trailing 0x12 0x34 heartbeat resolves on resync without dropping bytes
+    # Trailing 0x12 0x34 heartbeat resolves on resync without dropping bytes
     reader2 = P.FrameReader(None)
     assert reader2.feed(P.HEARTBEAT_BYTES) == []
     assert reader2.resync() == []
@@ -222,8 +225,7 @@ def test_gw18_fan_vs_heartbeat_and_resync() -> None:
 
 
 def test_fault_frame_broadcast_echo_and_expect_uid() -> None:
-    payload = bytes((1, 2)) + b"E04\x00\x00\x00\x00\x00"
-    raw_fault = P.build(0, P.FN_STATUS, P.ST_FAULT, 1, payload)
+    raw_fault = P.build(0, P.FN_STATUS, P.ST_FAULT, 1, b"\x01\x02E04\x00\x00\x00\x00\x00")
     frames, uid, dropped = P.decode_datagram(raw_fault, 0)
     assert uid is None and dropped == 0 and len(frames) == 1
     assert frames[0].statuses() == []
@@ -235,10 +237,9 @@ def test_fault_frame_broadcast_echo_and_expect_uid() -> None:
     assert len(echo_frames) == 1
     assert echo_frames[0].addresses() == []
 
-    # 16-byte datagram treated as UID only when expect_uid=True
-    uid_bytes = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
-    assert P.decode_datagram(uid_bytes, 0, expect_uid=True)[1] == uid_bytes.hex().upper()
-    f_no, u_no, drop_no = P.decode_datagram(uid_bytes, 0, expect_uid=False)
+    # Decode a 16-byte datagram as UID only when expect_uid=True
+    assert P.decode_datagram(_SAMPLE_UID, 0, expect_uid=True)[1] == _SAMPLE_UID.hex().upper()
+    f_no, u_no, drop_no = P.decode_datagram(_SAMPLE_UID, 0, expect_uid=False)
     assert f_no == [] and u_no is None and drop_no == 16
 
     # Heartbeat followed immediately by a valid frame must not stall FrameReader
@@ -248,7 +249,7 @@ def test_fault_frame_broadcast_echo_and_expect_uid() -> None:
     assert [f.raw for f in hb_frames] == [power_cmd]
     assert reader_hb.heartbeats == 1 and reader_hb.dropped == 0 and reader_hb.pending == 0
 
-    # 5-byte empty status reply (count == 0) is recognized for probe validation without altering FrameReader
+    # is_empty_status_frame recognizes 5-byte count==0 replies for probe validation
     empty_bus = bytes((2, P.FN_STATUS, P.ST_BUS, 0, (2 + P.FN_STATUS + P.ST_BUS) & 0xFF))
     assert P.is_empty_status_frame(empty_bus) == 2
     assert P.is_empty_status_frame(empty_bus, gateway=1) is None
@@ -315,7 +316,7 @@ def test_fixed_query_frames_and_reader_buffer_shrink() -> None:
             assert frame[6] == (sum(expected_head) & 0xFF)
 
     reader = P.FrameReader(1)
-    big = status_frame(1, P.ST_ALL, [FakeUnit(1, i) for i in range(1, 121)])
+    big = status_frame(1, P.ST_ALL, [FakeUnit(1, 1)] * 120)
     assert len(big) > 1200
     decoded = reader.feed(big)
     assert len(decoded) == 1
@@ -348,8 +349,7 @@ def test_cursor_scanner_banner_and_memoryview_datagrams() -> None:
     assert reader.pending == 0
     assert reader._buf.__sizeof__() <= 256
 
-    raw_uid = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
     frames_mv, uid_mv, drop_mv = P.decode_datagram(memoryview(f2), 1)
     assert len(frames_mv) == 1 and uid_mv is None and drop_mv == 0
-    frames_ba, uid_ba, drop_ba = P.decode_datagram(bytearray(raw_uid), 0, expect_uid=True)
-    assert frames_ba == [] and uid_ba == raw_uid.hex().upper() and drop_ba == 0
+    frames_ba, uid_ba, drop_ba = P.decode_datagram(bytearray(_SAMPLE_UID), 0, expect_uid=True)
+    assert frames_ba == [] and uid_ba == _SAMPLE_UID.hex().upper() and drop_ba == 0

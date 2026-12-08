@@ -1,9 +1,10 @@
-"""Tests for IP-redacted Home Assistant integration diagnostics."""
+"""Tests for host- and UID-redacted Home Assistant integration diagnostics."""
 from __future__ import annotations
 
 import json
 
-from custom_components.zhonghong_local.transport import protocol as P
+from homeassistant.config_entries import ConfigEntry
+
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -16,7 +17,7 @@ from custom_components.zhonghong_local.const import (
 from custom_components.zhonghong_local.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from homeassistant.config_entries import ConfigEntry
+from custom_components.zhonghong_local.transport import protocol as P
 from tests.fake_gateway import FakeUdpGateway, FakeUnit
 
 

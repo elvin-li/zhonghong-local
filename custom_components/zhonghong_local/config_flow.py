@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.helpers.selector import (
     SelectSelector,
@@ -12,7 +13,6 @@ from homeassistant.helpers.selector import (
     TextSelector,
     TextSelectorConfig,
 )
-import voluptuous as vol
 
 from .const import (
     CONF_GATEWAY_ADDR,
@@ -23,28 +23,32 @@ from .const import (
     DEFAULT_GATEWAY_ADDR,
     DEFAULT_PORT,
     DOMAIN,
-    TRANSPORTS,
     TRANSPORT_UDP,
+    TRANSPORTS,
     format_unit_names,
+    merged_entry_config,
     parse_unit_names,
 )
 from .transport import CannotConnectError, InvalidHostError, ProbeResult, async_probe_gateway
 
+_TRANSPORT_SELECTOR = SelectSelector(
+    SelectSelectorConfig(
+        options=list(TRANSPORTS),
+        mode=SelectSelectorMode.DROPDOWN,
+        translation_key="transport",
+    )
+)
+_UNIT_NAMES_SELECTOR = TextSelector(TextSelectorConfig(multiline=True))
+
 
 def _build_schema(defaults: Mapping[str, Any] | None = None) -> vol.Schema:
-    vals = dict(defaults or {})
+    vals = defaults or {}
     return vol.Schema(
         {
             vol.Required(CONF_HOST, default=str(vals.get(CONF_HOST, ""))): str,
             vol.Required(
                 CONF_TRANSPORT, default=str(vals.get(CONF_TRANSPORT, TRANSPORT_UDP))
-            ): SelectSelector(
-                SelectSelectorConfig(
-                    options=list(TRANSPORTS),
-                    mode=SelectSelectorMode.DROPDOWN,
-                    translation_key="transport",
-                )
-            ),
+            ): _TRANSPORT_SELECTOR,
             vol.Required(CONF_PORT, default=int(vals.get(CONF_PORT, DEFAULT_PORT))): int,
             vol.Required(
                 CONF_GATEWAY_ADDR,
@@ -52,53 +56,53 @@ def _build_schema(defaults: Mapping[str, Any] | None = None) -> vol.Schema:
             ): int,
             vol.Optional(
                 CONF_UNIT_NAMES, default=str(vals.get(CONF_UNIT_NAMES, ""))
-            ): TextSelector(TextSelectorConfig(multiline=True)),
+            ): _UNIT_NAMES_SELECTOR,
         }
     )
+
+
+def _parse_bounded_int(
+    raw: Any, default: int, max_val: int, errors: dict[str, str]
+) -> int:
+    try:
+        val = int(default if raw is None else raw)
+    except (TypeError, ValueError):
+        errors["base"] = "cannot_connect"
+        return default
+    if not 0 <= val <= max_val:
+        errors["base"] = "cannot_connect"
+    return val
 
 
 def _validate_and_normalize_inputs(
     user_input: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Validate form values prior to network probing."""
+    """Validate and normalize gateway form inputs before probing."""
     errors: dict[str, str] = {}
     host = str(user_input.get(CONF_HOST, "")).strip()
     transport = str(user_input.get(CONF_TRANSPORT, TRANSPORT_UDP)).strip().lower()
     if transport not in TRANSPORTS:
         transport = TRANSPORT_UDP
 
-    try:
-        port = int(user_input.get(CONF_PORT, DEFAULT_PORT))
-        if not 0 <= port <= 65535:
-            errors["base"] = "cannot_connect"
-    except (TypeError, ValueError):
-        port = DEFAULT_PORT
-        errors["base"] = "cannot_connect"
-
-    try:
-        gateway_addr = int(user_input.get(CONF_GATEWAY_ADDR, DEFAULT_GATEWAY_ADDR))
-        if not 0 <= gateway_addr <= 255:
-            errors["base"] = "cannot_connect"
-    except (TypeError, ValueError):
-        gateway_addr = DEFAULT_GATEWAY_ADDR
-        errors["base"] = "cannot_connect"
+    port = _parse_bounded_int(user_input.get(CONF_PORT), DEFAULT_PORT, 65535, errors)
+    gateway_addr = _parse_bounded_int(
+        user_input.get(CONF_GATEWAY_ADDR), DEFAULT_GATEWAY_ADDR, 255, errors
+    )
 
     raw_unit_names = str(user_input.get(CONF_UNIT_NAMES, "") or "")
-    normalized_unit_names = raw_unit_names.strip()
     try:
-        parsed_names = parse_unit_names(raw_unit_names)
-        normalized_unit_names = format_unit_names(parsed_names)
+        normalized_unit_names = format_unit_names(parse_unit_names(raw_unit_names))
     except ValueError:
+        normalized_unit_names = raw_unit_names.strip()
         errors[CONF_UNIT_NAMES] = "invalid_unit_names"
 
-    cleaned = {
+    return {
         CONF_HOST: host,
         CONF_TRANSPORT: transport,
         CONF_PORT: port,
         CONF_GATEWAY_ADDR: gateway_addr,
         CONF_UNIT_NAMES: normalized_unit_names,
-    }
-    return cleaned, errors
+    }, errors
 
 
 class _ZhongHongFlowMixin:
@@ -107,7 +111,7 @@ class _ZhongHongFlowMixin:
     async def _async_probe(
         self, host: str, transport: str, port: int, gateway_addr: int
     ) -> ProbeResult:
-        """Probe the gateway over UDP/TCP with automatic UDP 43708 <-> TCP 9999 fallback."""
+        """Probe gateway connectivity with UI flow timeouts."""
         return await async_probe_gateway(
             host,
             transport=transport,
@@ -149,31 +153,40 @@ class _ZhongHongFlowMixin:
             CONF_UNIT_NAMES: cleaned[CONF_UNIT_NAMES],
         }
 
+    async def _async_handle_form_submit(
+        self, step_id: str, user_input: dict[str, Any]
+    ) -> tuple[dict[str, Any], ProbeResult] | ConfigFlowResult:
+        cleaned, probe, errors = await self._async_validate_and_probe(user_input)
+        if errors or probe is None:
+            return self.async_show_form(  # type: ignore[attr-defined]
+                step_id=step_id,
+                data_schema=_build_schema(user_input),
+                errors=errors,
+            )
+        return self._build_entry_payload(cleaned, probe), probe
+
 
 class ZhongHongLocalConfigFlow(_ZhongHongFlowMixin, ConfigFlow, domain=DOMAIN):
-    """Handle initial setup config flow for ZhongHong Local VRF."""
+    """Config flow for ZhongHong Local VRF."""
 
     VERSION = 1
 
     @staticmethod
     def async_get_options_flow(config_entry: ConfigEntry) -> ZhongHongLocalOptionsFlow:
-        """Create the options flow handler."""
+        """Create options flow handler."""
         return ZhongHongLocalOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle the initial setup step."""
+        """Show setup form or validate gateway and create config entry."""
         if user_input is None:
             return self.async_show_form(step_id="user", data_schema=_build_schema())
 
-        cleaned, probe, errors = await self._async_validate_and_probe(user_input)
-        if errors or probe is None:
-            return self.async_show_form(
-                step_id="user",
-                data_schema=_build_schema(user_input),
-                errors=errors,
-            )
+        outcome = await self._async_handle_form_submit("user", user_input)
+        if not isinstance(outcome, tuple):
+            return outcome
+        payload, probe = outcome
 
         unique_id = (probe.gateway_uid or probe.host).lower()
         await self.async_set_unique_id(unique_id)
@@ -181,36 +194,29 @@ class ZhongHongLocalConfigFlow(_ZhongHongFlowMixin, ConfigFlow, domain=DOMAIN):
 
         return self.async_create_entry(
             title=f"ZhongHong VRF ({probe.host})",
-            data=self._build_entry_payload(cleaned, probe),
+            data=payload,
         )
 
 
 class ZhongHongLocalOptionsFlow(_ZhongHongFlowMixin, OptionsFlow):
-    """Handle runtime options updates for ZhongHong Local VRF."""
+    """Runtime options flow for ZhongHong Local VRF."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage gateway connection settings and indoor unit room names."""
-        try:
-            entry: ConfigEntry | None = self.config_entry
-        except (AttributeError, ValueError):
-            entry = None
-        current: dict[str, Any] = {**entry.data, **entry.options} if entry is not None else {}
-
+        """Show options form or validate and save updated settings."""
         if user_input is None:
+            try:
+                entry: ConfigEntry | None = self.config_entry
+            except (AttributeError, ValueError):
+                entry = None
+            current = merged_entry_config(entry) if entry is not None else None
             return self.async_show_form(
                 step_id="init", data_schema=_build_schema(current)
             )
 
-        cleaned, probe, errors = await self._async_validate_and_probe(user_input)
-        if errors or probe is None:
-            return self.async_show_form(
-                step_id="init",
-                data_schema=_build_schema(user_input),
-                errors=errors,
-            )
-
-        return self.async_create_entry(
-            title="", data=self._build_entry_payload(cleaned, probe)
-        )
+        outcome = await self._async_handle_form_submit("init", user_input)
+        if not isinstance(outcome, tuple):
+            return outcome
+        payload, _ = outcome
+        return self.async_create_entry(title="", data=payload)

@@ -1,10 +1,10 @@
 """ZhongHong (中弘/中宏) VRF local wire protocol (V2.37 + Keil-EWEB B17).
 
-Both binary transports use the same frame layout::
+Both binary transports share one frame layout::
 
     gateway | function | control | count | payload ... | checksum
 
-``checksum`` is ``sum(preceding_bytes) & 0xFF``.
+``checksum`` equals ``sum(preceding_bytes) & 0xFF``.
 """
 from __future__ import annotations
 
@@ -12,12 +12,11 @@ from dataclasses import dataclass, field
 
 TRANSPORT_UDP = "udp"
 TRANSPORT_TCP = "tcp"
-DEFAULT_PORT = 0  # 0 selects the protocol default (43708 UDP / 9999 TCP)
-DEFAULT_GATEWAY_ADDR = 0  # 0 = auto-detect
+DEFAULT_PORT = 0  # 0 selects the transport default port
+DEFAULT_GATEWAY_ADDR = 0  # 0 enables handshake auto-detection
 DEFAULT_TCP_PORT = 9999
 DEFAULT_UDP_PORT = 43708
 DEFAULT_TCP_GATEWAY_ADDR = 1
-DEFAULT_UDP_GATEWAY_ADDR = 0
 
 FN_STATUS = 0x50
 FN_POWER = 0x31
@@ -35,9 +34,6 @@ ST_SOME = 0x0F
 ST_ALL = 0xFF
 ONLINE_OK = 0x01
 ONLINE_OFF = 0x02
-POWER_OFF = 0x00
-POWER_ON = 0x01
-POWER_OFFLINE = ONLINE_OFF
 
 _STATUS_RECORD_LEN: dict[int, int] = {
     ST_ONE: 10,
@@ -79,10 +75,8 @@ TEMP_MAX = 32
 HEADER_LEN = 4
 GW_UID_LEN = 16
 HEARTBEAT_BYTES = b"\x12\x34"
-_HB0 = HEARTBEAT_BYTES[0]
-_HB1 = HEARTBEAT_BYTES[1]
+_HB0, _HB1 = HEARTBEAT_BYTES
 MAX_FRAME = HEADER_LEN + 10 * 255 + 1
-_BUF_SHRINK_THRESHOLD = 256
 _QUERY_GW_ID = b"\xff\xb0\x00\x00\x00\x00\xaf"
 _QUERY_ALL_FIXED = (
     b"\x00\x50\xff\xff\xff\xff\x4c",
@@ -102,7 +96,7 @@ _QUERY_FAULTS_FIXED = (
 
 
 class ZhongHongProtocolError(ValueError):
-    """Raised when a ZhongHong frame cannot be encoded or validated."""
+    """Invalid outbound ZhongHong frame field or control function."""
 
 
 def checksum(data: bytes | bytearray | memoryview) -> int:
@@ -111,9 +105,11 @@ def checksum(data: bytes | bytearray | memoryview) -> int:
 
 
 def _byte(value: int, field_name: str) -> int:
+    if type(value) is int and 0 <= value <= 0xFF:
+        return value
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFF:
         raise ZhongHongProtocolError(f"{field_name} must be an int in 0..255, got {value!r}")
-    return value
+    return int(value)
 
 
 def build(
@@ -124,120 +120,103 @@ def build(
     payload: bytes = b"",
 ) -> bytes:
     """Build a framed ZhongHong packet with trailing modulo-256 checksum."""
-    head = bytes((
-        _byte(gateway, "gateway"),
-        _byte(function, "function"),
-        _byte(control, "control"),
-        _byte(count, "count"),
-    ))
-    body = head + bytes(payload)
-    return body + bytes((checksum(body),))
+    gw = _byte(gateway, "gateway")
+    fn = _byte(function, "function")
+    ctl = _byte(control, "control")
+    cnt = _byte(count, "count")
+    if not payload:
+        return bytes((gw, fn, ctl, cnt, (gw + fn + ctl + cnt) & 0xFF))
+    raw_payload = payload if type(payload) is bytes else bytes(payload)
+    cs = (gw + fn + ctl + cnt + sum(raw_payload)) & 0xFF
+    return b"".join((bytes((gw, fn, ctl, cnt)), raw_payload, bytes((cs,))))
+
+
+def _broadcast_query(gateway: int, control: int, fixed: tuple[bytes, bytes, bytes]) -> bytes:
+    if type(gateway) is int:
+        if 0 <= gateway <= 2:
+            return fixed[gateway]
+        if 0 <= gateway <= 0xFF:
+            return bytes(
+                (gateway, FN_STATUS, control, 0xFF, 0xFF, 0xFF, (gateway + FN_STATUS + control - 3) & 0xFF)
+            )
+    return build(gateway, FN_STATUS, control, 0xFF, b"\xff\xff")
+
+
+def _unit_frame(gateway: int, function: int, control: int, outdoor: int, indoor: int) -> bytes:
+    if (
+        type(gateway) is int
+        and type(function) is int
+        and type(control) is int
+        and type(outdoor) is int
+        and type(indoor) is int
+        and 0 <= (gateway | function | control | outdoor | indoor) <= 0xFF
+    ):
+        return bytes(
+            (
+                gateway,
+                function,
+                control,
+                1,
+                outdoor,
+                indoor,
+                (gateway + function + control + 1 + outdoor + indoor) & 0xFF,
+            )
+        )
+    gw = _byte(gateway, "gateway")
+    fn = _byte(function, "function")
+    ctl = _byte(control, "control")
+    out = _byte(outdoor, "outdoor")
+    ind = _byte(indoor, "indoor")
+    return bytes((gw, fn, ctl, 1, out, ind, (gw + fn + ctl + 1 + out + ind) & 0xFF))
 
 
 def query_all(gateway: int) -> bytes:
-    """Build status-of-all-units query (also used as health/sync probe)."""
-    if type(gateway) is int:
-        if 0 <= gateway <= 2:
-            return _QUERY_ALL_FIXED[gateway]
-        if 0 <= gateway <= 0xFF:
-            return bytes(
-                (gateway, FN_STATUS, ST_ALL, 0xFF, 0xFF, 0xFF, (gateway + 0x34C) & 0xFF)
-            )
-    return build(gateway, FN_STATUS, ST_ALL, 0xFF, b"\xff\xff")
+    """Build status-of-all-units query (also serves as health/sync probe)."""
+    return _broadcast_query(gateway, ST_ALL, _QUERY_ALL_FIXED)
 
 
 def query_bus(gateway: int) -> bytes:
     """Build indoor-unit bus presence query."""
-    if type(gateway) is int:
-        if 0 <= gateway <= 2:
-            return _QUERY_BUS_FIXED[gateway]
-        if 0 <= gateway <= 0xFF:
-            return bytes(
-                (gateway, FN_STATUS, ST_BUS, 0xFF, 0xFF, 0xFF, (gateway + 0x24F) & 0xFF)
-            )
-    return build(gateway, FN_STATUS, ST_BUS, 0xFF, b"\xff\xff")
+    return _broadcast_query(gateway, ST_BUS, _QUERY_BUS_FIXED)
 
 
 def query_faults(gateway: int) -> bytes:
     """Build V2.37 OEM ASCII fault-code query."""
-    if type(gateway) is int:
-        if 0 <= gateway <= 2:
-            return _QUERY_FAULTS_FIXED[gateway]
-        if 0 <= gateway <= 0xFF:
-            return bytes(
-                (gateway, FN_STATUS, ST_FAULT, 0xFF, 0xFF, 0xFF, (gateway + 0x251) & 0xFF)
-            )
-    return build(gateway, FN_STATUS, ST_FAULT, 0xFF, b"\xff\xff")
+    return _broadcast_query(gateway, ST_FAULT, _QUERY_FAULTS_FIXED)
 
 
 def query_gateway_id() -> bytes:
-    """Build UDP gateway identity query (FF B0 00 00 00 00 AF -> 16-byte UID)."""
+    """Return fixed UDP gateway UID query frame (FF B0 00 00 00 00 AF -> 16-byte UID)."""
     return _QUERY_GW_ID
 
 
 def query_one(gateway: int, outdoor: int, indoor: int) -> bytes:
     """Build status query for a single indoor unit."""
-    if (
-        type(gateway) is int
-        and type(outdoor) is int
-        and type(indoor) is int
-        and 0 <= (gateway | outdoor | indoor) <= 0xFF
-    ):
-        return bytes(
-            (
-                gateway,
-                FN_STATUS,
-                ST_ONE,
-                1,
-                outdoor,
-                indoor,
-                (gateway + FN_STATUS + ST_ONE + 1 + outdoor + indoor) & 0xFF,
-            )
-        )
-    return build(
-        gateway,
-        FN_STATUS,
-        ST_ONE,
-        1,
-        bytes((_byte(outdoor, "outdoor"), _byte(indoor, "indoor"))),
-    )
+    return _unit_frame(gateway, FN_STATUS, ST_ONE, outdoor, indoor)
 
 
 def command(gateway: int, function: int, value: int, outdoor: int, indoor: int) -> bytes:
     """Build a single-unit control write frame."""
     if function not in CONTROL_FUNCTIONS:
         raise ZhongHongProtocolError(f"Unsupported control function: 0x{function:02x}")
-    if (
-        type(gateway) is int
-        and type(function) is int
-        and type(value) is int
-        and type(outdoor) is int
-        and type(indoor) is int
-        and 0 <= (gateway | function | value | outdoor | indoor) <= 0xFF
-    ):
-        return bytes(
-            (
-                gateway,
-                function,
-                value,
-                1,
-                outdoor,
-                indoor,
-                (gateway + function + value + 1 + outdoor + indoor) & 0xFF,
-            )
-        )
-    return build(
-        gateway,
-        function,
-        value,
-        1,
-        bytes((_byte(outdoor, "outdoor"), _byte(indoor, "indoor"))),
-    )
+    return _unit_frame(gateway, function, value, outdoor, indoor)
+
+
+class _UnitAddr:
+    """Shared `(outdoor, indoor)` address accessor for unit record dataclasses."""
+
+    __slots__ = ()
+    outdoor: int
+    indoor: int
+
+    @property
+    def addr(self) -> tuple[int, int]:
+        return (self.outdoor, self.indoor)
 
 
 @dataclass(frozen=True, slots=True)
-class UnitStatus:
-    """Decoded 10-byte indoor unit status record."""
+class UnitStatus(_UnitAddr):
+    """Indoor unit climate status from a 10-byte status record."""
 
     outdoor: int
     indoor: int
@@ -251,45 +230,32 @@ class UnitStatus:
     raw_power: int | None = None
 
     @property
-    def addr(self) -> tuple[int, int]:
-        return (self.outdoor, self.indoor)
-
-    @property
     def is_offline(self) -> bool:
-        return self.raw_power is not None and (
-            self.raw_power == ONLINE_OFF or self.raw_power > 0x03
-        )
+        rp = self.raw_power
+        return rp is not None and (rp == ONLINE_OFF or rp > 0x03)
 
 
 @dataclass(frozen=True, slots=True)
-class UnitPresence:
-    """Decoded 3-byte VRF bus presence record."""
+class UnitPresence(_UnitAddr):
+    """Indoor unit bus presence from a 3-byte status record."""
 
     outdoor: int
     indoor: int
     online: int
 
-    @property
-    def addr(self) -> tuple[int, int]:
-        return (self.outdoor, self.indoor)
-
 
 @dataclass(frozen=True, slots=True)
-class UnitFault:
-    """Decoded 10-byte V2.37 OEM ASCII fault record."""
+class UnitFault(_UnitAddr):
+    """Indoor unit V2.37 OEM ASCII fault code from a 10-byte fault record."""
 
     outdoor: int
     indoor: int
     code: str
 
-    @property
-    def addr(self) -> tuple[int, int]:
-        return (self.outdoor, self.indoor)
-
 
 @dataclass(frozen=True, slots=True)
 class Frame:
-    """Validated wire frame from the gateway."""
+    """Validated ZhongHong wire frame."""
 
     gateway: int
     function: int
@@ -312,16 +278,16 @@ class Frame:
         p = self.payload
         return [
             UnitStatus(
-                outdoor=p[i],
-                indoor=p[i + 1],
-                on=(p[i + 2] != ONLINE_OFF and p[i + 2] <= 0x03 and bool(p[i + 2] & 1)),
-                target=p[i + 3],
-                mode=p[i + 4],
-                fan=p[i + 5],
-                room=p[i + 6],
-                error=p[i + 7],
-                swing=p[i + 8],
-                raw_power=p[i + 2],
+                p[i],
+                p[i + 1],
+                ((pw := p[i + 2]) & ~2) == 1,
+                p[i + 3],
+                p[i + 4],
+                p[i + 5],
+                p[i + 6],
+                p[i + 7],
+                p[i + 8],
+                pw,
             )
             for i in range(0, len(p) - 9, 10)
         ]
@@ -336,14 +302,15 @@ class Frame:
         if self.function != FN_STATUS or self.control != ST_FAULT:
             return []
         p = self.payload
-        return [
-            UnitFault(
-                outdoor=p[i],
-                indoor=p[i + 1],
-                code=p[i + 2 : i + 10].split(b"\x00", 1)[0].strip().decode("ascii", errors="replace"),
-            )
-            for i in range(0, len(p) - 9, 10)
-        ]
+        out: list[UnitFault] = []
+        for i in range(0, len(p) - 9, 10):
+            if p[i + 2] == 0:
+                code = ""
+            else:
+                end = p.find(0, i + 2, i + 10)
+                code = p[i + 2 : (i + 10 if end < 0 else end)].strip().decode("ascii", errors="replace")
+            out.append(UnitFault(p[i], p[i + 1], code))
+        return out
 
     def addresses(self) -> list[tuple[int, int]]:
         if self.function not in CONTROL_FUNCTIONS or (
@@ -367,13 +334,11 @@ def payload_len(function: int, control: int, count: int) -> int | None:
 def _starts_valid_frame(
     view: memoryview, start: int, rem: int, gateway: int | None
 ) -> bool:
-    """Return True when ``view[start : start + rem]`` begins with a complete valid frame."""
+    """Return True if ``view[start : start + rem]`` begins with a non-empty frame or 7-byte 0xFF query."""
     if rem < 7:
         return False
     gw, fn, ctl, n = view[start], view[start + 1], view[start + 2], view[start + 3]
-    if gateway is not None and gw != gateway:
-        return False
-    if n == 0:
+    if (gateway is not None and gw != gateway) or n == 0:
         return False
     if (
         n == 0xFF
@@ -381,7 +346,7 @@ def _starts_valid_frame(
         and view[start + 4] == 0xFF
         and view[start + 5] == 0xFF
     ):
-        return view[start + 6] == (sum(view[start : start + 6]) & 0xFF)
+        return view[start + 6] == ((gw + fn + ctl + n - 2) & 0xFF)
     plen = payload_len(fn, ctl, n)
     if plen is None:
         return False
@@ -393,23 +358,29 @@ def _starts_valid_frame(
 
 def is_empty_status_frame(data: bytes | bytearray, gateway: int | None = None) -> int | None:
     """Return gateway byte if *data* contains a valid 5-byte empty status reply (count == 0)."""
-    for i in range(len(data) - 4):
-        gw = data[i]
+    end = len(data) - 3
+    pos = 1
+    while pos < end:
+        j = data.find(FN_STATUS, pos, end)
+        if j < 0:
+            return None
+        gw = data[j - 1]
+        ctl = data[j + 1]
         if (
             (gateway is None or gw == gateway)
-            and data[i + 1] == FN_STATUS
-            and data[i + 2] in _STATUS_RECORD_LEN
-            and data[i + 3] == 0
-            and ((gw + FN_STATUS + data[i + 2]) & 0xFF) == data[i + 4]
+            and ctl in _STATUS_RECORD_LEN
+            and data[j + 2] == 0
+            and ((gw + FN_STATUS + ctl) & 0xFF) == data[j + 3]
         ):
             return gw
+        pos = j + 1
     return None
 
 
 def _is_heartbeat_head(
     view: memoryview, pos: int, rem: int, gateway: int | None
 ) -> bool | None:
-    """Disambiguate leading ``0x12 0x34`` between TCP heartbeat and ``gw=0x12 FN_FAN``."""
+    """Classify leading ``0x12 0x34``: True for heartbeat, False for ``gw=0x12 FN_FAN``, or None if incomplete."""
     if gateway is not None and gateway != _HB0:
         return True
     if rem < 4:
@@ -419,10 +390,9 @@ def _is_heartbeat_head(
         return True
     if n > 1:
         if rem >= 7 and view[pos + 4] == 0xFF and view[pos + 5] == 0xFF:
-            return (sum(view[pos : pos + 6]) & 0xFF) != view[pos + 6]
+            return ((ctl + n + 0x44) & 0xFF) != view[pos + 6]
         if n == 0xFF:
-            tail = view[pos + 4 : pos + min(rem, 6)]
-            if rem < 7 and all(b == 0xFF for b in tail):
+            if rem < 7 and (rem < 5 or view[pos + 4] == 0xFF) and (rem < 6 or view[pos + 5] == 0xFF):
                 return None
             return True
         if _starts_valid_frame(view, pos + 2, rem - 2, gateway):
@@ -436,14 +406,17 @@ def _is_heartbeat_head(
 def _scan_frames(
     view: memoryview, gateway: int | None, frames: list[Frame]
 ) -> tuple[int, int, int]:
-    """Scan *view* with a zero-copy cursor, returning ``(consumed, dropped, heartbeats)``."""
+    """Append valid decoded frames from *view* into *frames* and return ``(consumed, dropped, heartbeats)``."""
     n_buf = len(view)
     pos = 0
     dropped = 0
     heartbeats = 0
+    status_len_get = _STATUS_RECORD_LEN.get
+    control_fns = CONTROL_FUNCTIONS
     while pos < n_buf:
         rem = n_buf - pos
-        if rem >= 2 and view[pos] == _HB0 and view[pos + 1] == _HB1:
+        b0 = view[pos]
+        if b0 == _HB0 and rem >= 2 and view[pos + 1] == _HB1:
             hb = _is_heartbeat_head(view, pos, rem, gateway)
             if hb is True:
                 pos += 2
@@ -453,8 +426,12 @@ def _scan_frames(
                 break
         if rem < HEADER_LEN + 1:
             break
-        gw, fn, ctl, count = view[pos], view[pos + 1], view[pos + 2], view[pos + 3]
-        if gateway is not None and gw != gateway:
+        if gateway is not None and b0 != gateway:
+            pos += 1
+            dropped += 1
+            continue
+        fn, ctl, count = view[pos + 1], view[pos + 2], view[pos + 3]
+        if count == 0:
             pos += 1
             dropped += 1
             continue
@@ -464,11 +441,11 @@ def _scan_frames(
             and rem >= 7
             and view[pos + 4] == 0xFF
             and view[pos + 5] == 0xFF
-            and view[pos + 6] == (sum(view[pos : pos + 6]) & 0xFF)
+            and view[pos + 6] == ((b0 + ctl + 0x4D) & 0xFF)
         ):
-            pos += 7  # strip reflected query_all / query_bus / query_faults
+            pos += 7  # Skip reflected 7-byte status query
             continue
-        if count > 1 and fn in CONTROL_FUNCTIONS:
+        if count > 1 and fn in control_fns:
             if count == 0xFF and (
                 (rem >= 5 and view[pos + 4] != 0xFF)
                 or (rem >= 6 and view[pos + 5] != 0xFF)
@@ -481,30 +458,36 @@ def _scan_frames(
             if (
                 view[pos + 4] == 0xFF
                 and view[pos + 5] == 0xFF
-                and view[pos + 6] == (sum(view[pos : pos + 6]) & 0xFF)
+                and view[pos + 6] == ((b0 + fn + ctl + count - 2) & 0xFF)
             ):
                 raw = bytes(view[pos : pos + 7])
-                frames.append(Frame(gw, fn, ctl, count, b"\xff\xff", raw))
+                frames.append(Frame(b0, fn, ctl, count, b"\xff\xff", raw))
                 pos += 7
                 continue
             if count == 0xFF:
                 pos += 1
                 dropped += 1
                 continue
-        plen = payload_len(fn, ctl, count)
-        if plen is None or count == 0:
+        if fn == FN_STATUS:
+            rec_len = status_len_get(ctl)
+            plen = None if rec_len is None else rec_len * count
+        elif fn in control_fns:
+            plen = _ADDR_RECORD_LEN * count
+        else:
+            plen = None
+        if plen is None:
             pos += 1
             dropped += 1
             continue
         total = HEADER_LEN + plen + 1
         if rem < total:
             break
-        raw = bytes(view[pos : pos + total])
-        if ((sum(raw) - raw[-1]) & 0xFF) != raw[-1]:
+        if (sum(view[pos : pos + total - 1]) & 0xFF) != view[pos + total - 1]:
             pos += 1
             dropped += 1
             continue
-        frames.append(Frame(gw, fn, ctl, count, raw[HEADER_LEN : total - 1], raw))
+        raw = bytes(view[pos : pos + total])
+        frames.append(Frame(b0, fn, ctl, count, raw[HEADER_LEN : total - 1], raw))
         pos += total
     return pos, dropped, heartbeats
 
@@ -525,24 +508,36 @@ class FrameReader:
         return len(self._buf)
 
     def resync(self) -> list[Frame]:
-        """Drop one stalled leading byte and drain any valid frames behind it."""
-        if self._buf == HEARTBEAT_BYTES:
-            if self._buf.__sizeof__() > _BUF_SHRINK_THRESHOLD:
-                self._buf = bytearray()
-            else:
-                self._buf.clear()
+        """Consume a stalled 2-byte heartbeat or drop one leading byte, then drain valid frames."""
+        buf = self._buf
+        if buf == HEARTBEAT_BYTES:
+            buf.clear()
             self.heartbeats += 1
             return []
-        if self._buf:
-            del self._buf[:1]
+        if buf:
+            del buf[:1]
             self.dropped += 1
         return self._drain_frames()
 
     def feed(self, data: bytes | bytearray | memoryview) -> list[Frame]:
-        """Append *data* and return all complete, checksum-verified frames."""
-        if not data and not self._buf:
+        """Consume *data* and return all complete, checksum-verified frames."""
+        if not data:
             return []
-        self._buf += data
+        buf = self._buf
+        if not buf:
+            frames: list[Frame] = []
+            view = data if isinstance(data, memoryview) else memoryview(data)
+            try:
+                pos, dropped, hbs = _scan_frames(view, self.gateway, frames)
+                self.dropped += dropped
+                self.heartbeats += hbs
+                if pos < len(view):
+                    buf.extend(view[pos:])
+            finally:
+                if not isinstance(data, memoryview):
+                    view.release()
+            return frames
+        buf += data
         return self._drain_frames()
 
     def _drain_frames(self) -> list[Frame]:
@@ -558,15 +553,9 @@ class FrameReader:
         finally:
             view.release()
         if pos >= len(buf):
-            if buf.__sizeof__() > _BUF_SHRINK_THRESHOLD:
-                self._buf = bytearray()
-            else:
-                buf.clear()
+            buf.clear()
         elif pos > 0:
             del buf[:pos]
-        if len(self._buf) > MAX_FRAME:
-            self.dropped += len(self._buf)
-            self._buf = bytearray()
         return frames
 
 
@@ -576,11 +565,11 @@ def decode_datagram(
     *,
     expect_uid: bool = True,
 ) -> tuple[list[Frame], str | None, int]:
-    """Decode one discrete UDP datagram into ``(frames, gateway_uid, dropped_bytes)``.
+    """Decode one UDP datagram into ``(frames, gateway_uid, dropped_bytes)``.
 
-    Valid status/bus/control frames have lengths ``5 + 10n``, ``5 + 3n`` or ``5 + 2n``,
-    none of which can equal 16; a 16-byte datagram without a valid frame is the hardware
-    UID reply to ``0xB0`` when ``expect_uid`` is enabled.
+    Valid status/bus/control frames have lengths ``5 + 10n``, ``5 + 3n``, or ``5 + 2n``
+    (never 16); a 16-byte non-frame datagram is the ``0xB0`` hardware UID reply when
+    ``expect_uid`` is enabled.
     """
     raw = data if isinstance(data, bytes) else bytes(data)
     if raw == HEARTBEAT_BYTES:
@@ -605,13 +594,16 @@ def decode_datagram(
                 if count > 1 and nbytes == 7 and raw[4] == 0xFF and raw[5] == 0xFF:
                     if ((sum(raw) - raw[-1]) & 0xFF) == raw[-1]:
                         return [Frame(gw, fn, ctl, count, b"\xff\xff", raw)], None, 0
-                elif count < 0xFF and nbytes == HEADER_LEN + _ADDR_RECORD_LEN * count + 1:
-                    if ((sum(raw) - raw[-1]) & 0xFF) == raw[-1]:
-                        return (
-                            [Frame(gw, fn, ctl, count, raw[HEADER_LEN : nbytes - 1], raw)],
-                            None,
-                            0,
-                        )
+                elif (
+                    count < 0xFF
+                    and nbytes == HEADER_LEN + _ADDR_RECORD_LEN * count + 1
+                    and ((sum(raw) - raw[-1]) & 0xFF) == raw[-1]
+                ):
+                    return (
+                        [Frame(gw, fn, ctl, count, raw[HEADER_LEN : nbytes - 1], raw)],
+                        None,
+                        0,
+                    )
     reader = FrameReader(gateway)
     frames = reader.feed(raw)
     if not frames and expect_uid and nbytes == GW_UID_LEN:

@@ -1,7 +1,7 @@
 """Climate platform for ZhongHong Local VRF indoor units."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+import contextlib
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -16,14 +16,13 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
-from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
     CLIMATE_TRANSLATION_KEY,
-    FAN_MODES,
     FAN_MODE_TO_RAW,
+    FAN_MODES,
     RAW_TO_FAN_MODE,
 )
 from .core import (
@@ -36,8 +35,12 @@ from .core import (
 from .transport import protocol as P
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+    from .core import UnitState
 
 ATTR_HVAC_MODE = "hvac_mode"
 
@@ -64,6 +67,23 @@ _HVAC_MODES: list[HVACMode] = [
 _VALID_HVAC_BY_VALUE: dict[str, HVACMode] = {mode.value: mode for mode in _HVAC_MODES}
 
 
+def _try_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    with contextlib.suppress(TypeError, ValueError):
+        return float(val)
+    return None
+
+
+def _resolve_hvac_write(hvac_mode: HVACMode) -> tuple[bool, int | None]:
+    if hvac_mode == HVACMode.OFF:
+        return False, None
+    raw_mode = HVAC_MODE_TO_RAW.get(hvac_mode)
+    if raw_mode is None:
+        raise HomeAssistantError(f"Unsupported HVAC mode: {hvac_mode}")
+    return True, raw_mode
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ZhongHongConfigEntry,
@@ -71,14 +91,13 @@ async def async_setup_entry(
 ) -> None:
     """Set up ZhongHong VRF climate entities and subscribe to live unit discovery."""
     hub = get_hub(entry)
-    assert hub is not None
-    async_setup_unit_entities(
-        hub, entry, async_add_entities, lambda h, o, i: ZhongHongClimateEntity(h, o, i)
-    )
+    if hub is None:
+        return
+    async_setup_unit_entities(hub, entry, async_add_entities, ZhongHongClimateEntity)
 
 
 class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
-    """Representation of a ZhongHong VRF indoor air-conditioning unit."""
+    """Climate entity for a ZhongHong VRF indoor unit."""
 
     _attr_name = None
     _attr_translation_key = CLIMATE_TRANSLATION_KEY
@@ -108,14 +127,13 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
                 "fault_code": 0,
             }
         )
-        self._last_written_sig: tuple[Any, ...] | None = None
         self._restored_hvac_mode: HVACMode | None = None
         self._restored_target_temp: float | None = None
         self._restored_current_temp: float | None = None
         self._restored_fan_mode: str | None = None
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to push updates and restore last state until first live frame."""
+        """Register hub update listener and restore cached state when live status is absent."""
         await super().async_added_to_hass()
 
         unit = self._unit
@@ -131,57 +149,61 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
             self._restored_hvac_mode = restored_mode
 
         attrs = last_state.attributes or {}
-        if attrs.get(ATTR_TEMPERATURE) is not None:
-            try:
-                self._restored_target_temp = float(attrs[ATTR_TEMPERATURE])
-            except (TypeError, ValueError):
-                pass
-        if attrs.get("current_temperature") is not None:
-            try:
-                self._restored_current_temp = float(attrs["current_temperature"])
-            except (TypeError, ValueError):
-                pass
+        if (target := _try_float(attrs.get(ATTR_TEMPERATURE))) is not None:
+            self._restored_target_temp = target
+        if (current := _try_float(attrs.get("current_temperature"))) is not None:
+            self._restored_current_temp = current
         raw_fan_name = attrs.get("fan_mode")
-        if isinstance(raw_fan_name, str) and raw_fan_name in FAN_MODE_TO_RAW:
-            self._restored_fan_mode = RAW_TO_FAN_MODE[FAN_MODE_TO_RAW[raw_fan_name]]
+        if isinstance(raw_fan_name, str) and (
+            raw_fan := FAN_MODE_TO_RAW.get(raw_fan_name)
+        ) is not None:
+            self._restored_fan_mode = RAW_TO_FAN_MODE[raw_fan]
 
-    @property
-    def hvac_mode(self) -> HVACMode | None:
-        unit = self._unit
+    def _hvac_mode_for(self, unit: UnitState | None) -> HVACMode | None:
         if unit is None:
             return None
         on = unit.effective_on
         if on is False:
             return HVACMode.OFF
-        mode_byte = unit.effective_mode
         if on is True:
-            if mode_byte is not None and mode_byte in RAW_TO_HVAC_MODE:
-                return RAW_TO_HVAC_MODE[mode_byte]
+            mode_byte = unit.effective_mode
+            if mode_byte is not None and (mode := RAW_TO_HVAC_MODE.get(mode_byte)) is not None:
+                return mode
             if self._restored_hvac_mode not in (None, HVACMode.OFF):
                 return self._restored_hvac_mode
             return HVACMode.COOL
         return self._restored_hvac_mode
 
+    def _target_temp_for(self, unit: UnitState | None) -> float | None:
+        if unit is not None and (target := unit.effective_target_temp) is not None:
+            return float(target)
+        return self._restored_target_temp
+
+    def _current_temp_for(self, unit: UnitState | None) -> float | None:
+        if unit is not None and (room := unit.room_temp) is not None:
+            return float(room)
+        return self._restored_current_temp
+
+    def _fan_mode_for(self, unit: UnitState | None) -> str | None:
+        if unit is not None and (fan := unit.effective_fan) is not None:
+            return RAW_TO_FAN_MODE.get(fan)
+        return self._restored_fan_mode
+
+    @property
+    def hvac_mode(self) -> HVACMode | None:
+        return self._hvac_mode_for(self._unit)
+
     @property
     def native_target_temperature(self) -> float | None:
-        unit = self._unit
-        if unit is not None and unit.effective_target_temp is not None:
-            return float(unit.effective_target_temp)
-        return self._restored_target_temp
+        return self._target_temp_for(self._unit)
 
     @property
     def native_current_temperature(self) -> float | None:
-        unit = self._unit
-        if unit is not None and unit.room_temp is not None:
-            return float(unit.room_temp)
-        return self._restored_current_temp
+        return self._current_temp_for(self._unit)
 
     @property
     def fan_mode(self) -> str | None:
-        unit = self._unit
-        if unit is not None and unit.effective_fan is not None:
-            return RAW_TO_FAN_MODE.get(unit.effective_fan)
-        return self._restored_fan_mode
+        return self._fan_mode_for(self._unit)
 
     @property
     def extra_state_attributes(self) -> Mapping[str, Any]:
@@ -191,49 +213,30 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
             return self._ok_attrs
         return {**self._ok_attrs, "fault_code": code}
 
-    @callback
-    def _handle_hub_update(self) -> None:
-        unit = self._unit
-        sig = (
-            self.available,
-            self.hvac_mode,
-            self.native_target_temperature,
-            self.native_current_temperature,
-            self.fan_mode,
+    def _state_signature(self, unit: UnitState | None) -> tuple[Any, ...]:
+        return (
+            unit is not None and unit.online,
+            self._hvac_mode_for(unit),
+            self._target_temp_for(unit),
+            self._current_temp_for(unit),
+            self._fan_mode_for(unit),
             unit.error_code if unit is not None else 0,
         )
-        if sig == self._last_written_sig:
-            return
-        self._last_written_sig = sig
-        self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        """Set new target HVAC mode (OFF turns power off; active modes turn power on)."""
-        if hvac_mode == HVACMode.OFF:
-            await self._hub.async_write_unit(self._outdoor, self._indoor, on=False)
-            return
-        raw_mode = HVAC_MODE_TO_RAW.get(hvac_mode)
-        if raw_mode is None:
-            raise HomeAssistantError(f"Unsupported HVAC mode: {hvac_mode}")
-        await self._hub.async_write_unit(
-            self._outdoor, self._indoor, on=True, mode=raw_mode
-        )
+        """Set target HVAC mode, toggling power accordingly."""
+        on, raw_mode = _resolve_hvac_write(hvac_mode)
+        await self._hub.async_write_unit(self._outdoor, self._indoor, on=on, mode=raw_mode)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Set new target temperature (and optional hvac_mode in one paced call)."""
+        """Set target temperature and optional HVAC mode in one hub write."""
         hvac_mode: HVACMode | None = kwargs.get(ATTR_HVAC_MODE)
         temp = kwargs.get(ATTR_TEMPERATURE)
         on: bool | None = None
         raw_mode: int | None = None
 
         if hvac_mode is not None:
-            if hvac_mode == HVACMode.OFF:
-                on = False
-            else:
-                raw_mode = HVAC_MODE_TO_RAW.get(hvac_mode)
-                if raw_mode is None:
-                    raise HomeAssistantError(f"Unsupported HVAC mode: {hvac_mode}")
-                on = True
+            on, raw_mode = _resolve_hvac_write(hvac_mode)
 
         await self._hub.async_write_unit(
             self._outdoor,
@@ -244,16 +247,16 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
         )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
-        """Set new fan speed mode."""
+        """Set target fan speed mode."""
         raw_fan = FAN_MODE_TO_RAW.get(fan_mode)
         if raw_fan is None:
             raise HomeAssistantError(f"Unsupported fan mode: {fan_mode!r}")
         await self._hub.async_write_unit(self._outdoor, self._indoor, fan=raw_fan)
 
     async def async_turn_on(self) -> None:
-        """Turn the indoor unit on."""
+        """Turn indoor unit on."""
         await self._hub.async_write_unit(self._outdoor, self._indoor, on=True)
 
     async def async_turn_off(self) -> None:
-        """Turn the indoor unit off."""
+        """Turn indoor unit off."""
         await self._hub.async_write_unit(self._outdoor, self._indoor, on=False)

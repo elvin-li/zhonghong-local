@@ -1,8 +1,8 @@
 """Pytest fixtures and import path setup for zhonghong_local."""
 from __future__ import annotations
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
 

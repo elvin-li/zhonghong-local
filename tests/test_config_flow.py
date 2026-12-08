@@ -1,9 +1,13 @@
 """Tests for UI ConfigFlow, live UDP<->TCP auto-fallback, and OptionsFlow reload."""
 from __future__ import annotations
 
-import pytest
+import asyncio
+from typing import Any
 
-from custom_components.zhonghong_local.transport.client import async_probe_gateway
+import pytest
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.data_entry_flow import AbortFlow
+
 from custom_components.zhonghong_local.config_flow import ZhongHongLocalConfigFlow
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
@@ -15,64 +19,70 @@ from custom_components.zhonghong_local.const import (
     TRANSPORT_TCP,
     TRANSPORT_UDP,
 )
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.data_entry_flow import AbortFlow
-from tests.fake_gateway import FakeTcpGateway, FakeUdpGateway, FakeUnit
+from custom_components.zhonghong_local.core import ZhongHongHub
+from custom_components.zhonghong_local.transport import protocol as P
+from custom_components.zhonghong_local.transport.client import async_probe_gateway
+from tests.fake_gateway import (
+    FakeTcpGateway,
+    FakeUdpGateway,
+    FakeUnit,
+    unused_localhost_port,
+)
+
+
+def _user_input(
+    *,
+    host: str = "127.0.0.1",
+    transport: str = TRANSPORT_UDP,
+    port: int = 0,
+    gateway_addr: int = 0,
+    unit_names: str = "",
+) -> dict[str, Any]:
+    return {
+        CONF_HOST: host,
+        CONF_TRANSPORT: transport,
+        CONF_PORT: port,
+        CONF_GATEWAY_ADDR: gateway_addr,
+        CONF_UNIT_NAMES: unit_names,
+    }
+
+
+def _make_flow(hass, **probe_kwargs: Any) -> ZhongHongLocalConfigFlow:
+    flow = ZhongHongLocalConfigFlow()
+    flow.hass = hass
+    if probe_kwargs:
+        override_port = probe_kwargs.pop("port", None)
+
+        async def _probe(host: str, transport: str, port: int, gw: int):
+            target_port = port if override_port is None else override_port
+            return await async_probe_gateway(
+                host, transport=transport, port=target_port, gateway_addr=gw, **probe_kwargs
+            )
+
+        flow._async_probe = _probe  # type: ignore[method-assign]
+    return flow
 
 
 async def test_config_flow_validation_errors(hass) -> None:
-    flow = ZhongHongLocalConfigFlow()
-    flow.hass = hass
+    flow = _make_flow(hass)
 
     step = await flow.async_step_user(None)
     assert step["type"] == "form" and step["step_id"] == "user"
 
     # Invalid host
-    bad_host = await flow.async_step_user(
-        {
-            CONF_HOST: "http://bad-url/path",
-            CONF_TRANSPORT: TRANSPORT_UDP,
-            CONF_PORT: 0,
-            CONF_GATEWAY_ADDR: 0,
-            CONF_UNIT_NAMES: "",
-        }
-    )
+    bad_host = await flow.async_step_user(_user_input(host="http://bad-url/path"))
     assert bad_host["type"] == "form"
     assert bad_host["errors"] == {CONF_HOST: "invalid_host"}
 
     # Invalid unit_names syntax
-    bad_names = await flow.async_step_user(
-        {
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_UDP,
-            CONF_PORT: 0,
-            CONF_GATEWAY_ADDR: 0,
-            CONF_UNIT_NAMES: "not-an-address",
-        }
-    )
+    bad_names = await flow.async_step_user(_user_input(unit_names="not-an-address"))
     assert bad_names["type"] == "form"
     assert bad_names["errors"] == {CONF_UNIT_NAMES: "invalid_unit_names"}
 
     # Unreachable port -> cannot_connect
-    dead = await FakeUdpGateway([FakeUnit(1, 1)]).start()
-    closed_port = dead.port
-    await dead.stop()
-
-    async def _fast_probe(host: str, transport: str, port: int, gw: int):
-        return await async_probe_gateway(
-            host, transport=transport, port=port, gateway_addr=gw, timeout=0.25
-        )
-
-    flow._async_probe = _fast_probe  # type: ignore[method-assign]
-    unreachable = await flow.async_step_user(
-        {
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_UDP,
-            CONF_PORT: closed_port,
-            CONF_GATEWAY_ADDR: 0,
-            CONF_UNIT_NAMES: "",
-        }
-    )
+    closed_port = unused_localhost_port()
+    flow = _make_flow(hass, timeout=0.25)
+    unreachable = await flow.async_step_user(_user_input(port=closed_port))
     assert unreachable["type"] == "form"
     assert unreachable["errors"] == {"base": "cannot_connect"}
 
@@ -80,26 +90,15 @@ async def test_config_flow_validation_errors(hass) -> None:
 async def test_config_flow_udp_success_and_duplicate_abort(hass) -> None:
     fake = await FakeUdpGateway([FakeUnit(1, 1), FakeUnit(1, 2)]).start()
     try:
-        flow = ZhongHongLocalConfigFlow()
-        flow.hass = hass
+        flow = _make_flow(hass)
         result = await flow.async_step_user(
-            {
-                CONF_HOST: "127.0.0.1",
-                CONF_TRANSPORT: TRANSPORT_UDP,
-                CONF_PORT: fake.port,
-                CONF_GATEWAY_ADDR: 0,
-                CONF_UNIT_NAMES: "1-1=餐厅空调\n1-2=书房空调",
-            }
+            _user_input(port=fake.port, unit_names="1-1=餐厅空调\n1-2=书房空调")
         )
         assert result["type"] == "create_entry"
         assert result["title"] == "ZhongHong VRF (127.0.0.1)"
-        assert result["data"] == {
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_UDP,
-            CONF_PORT: fake.port,
-            CONF_GATEWAY_ADDR: 0,
-            CONF_UNIT_NAMES: "1-1=餐厅空调\n1-2=书房空调",
-        }
+        assert result["data"] == _user_input(
+            port=fake.port, unit_names="1-1=餐厅空调\n1-2=书房空调"
+        )
 
         hass.config_entries.add_entry(
             ConfigEntry(
@@ -110,29 +109,18 @@ async def test_config_flow_udp_success_and_duplicate_abort(hass) -> None:
             )
         )
 
-        flow2 = ZhongHongLocalConfigFlow()
-        flow2.hass = hass
+        flow2 = _make_flow(hass)
         with pytest.raises(AbortFlow) as exc_info:
-            await flow2.async_step_user(
-                {
-                    CONF_HOST: "127.0.0.1",
-                    CONF_TRANSPORT: TRANSPORT_UDP,
-                    CONF_PORT: fake.port,
-                    CONF_GATEWAY_ADDR: 0,
-                    CONF_UNIT_NAMES: "",
-                }
-            )
+            await flow2.async_step_user(_user_input(port=fake.port))
         assert exc_info.value.reason == "already_configured"
     finally:
         await fake.stop()
 
 
 async def test_probe_auto_fallback_tcp_to_udp_and_udp_to_tcp(hass) -> None:
-    # Case 1: B17 firmware where TCP fails and UDP succeeds -> auto-falls back to UDP!
+    # Case 1: TCP fails and UDP succeeds -> auto-falls back to UDP
     udp_gw = await FakeUdpGateway([FakeUnit(1, 1)], gw=0).start()
-    dead_tcp = await FakeTcpGateway([FakeUnit(1, 1)]).start()
-    dead_tcp_port = dead_tcp.port
-    await dead_tcp.stop()
+    dead_tcp_port = unused_localhost_port()
 
     try:
         probe_res = await async_probe_gateway(
@@ -147,40 +135,17 @@ async def test_probe_auto_fallback_tcp_to_udp_and_udp_to_tcp(hass) -> None:
         assert probe_res.transport == TRANSPORT_UDP
         assert probe_res.effective_port == udp_gw.port
 
-        flow = ZhongHongLocalConfigFlow()
-        flow.hass = hass
-
-        async def _fallback_probe(host: str, transport: str, port: int, gw: int):
-            return await async_probe_gateway(
-                host,
-                transport=transport,
-                port=dead_tcp_port,
-                gateway_addr=gw,
-                timeout=0.3,
-                fallback_port=udp_gw.port,
-            )
-
-        flow._async_probe = _fallback_probe  # type: ignore[method-assign]
-        res = await flow.async_step_user(
-            {
-                CONF_HOST: "127.0.0.1",
-                CONF_TRANSPORT: TRANSPORT_TCP,
-                CONF_PORT: 0,
-                CONF_GATEWAY_ADDR: 0,
-                CONF_UNIT_NAMES: "",
-            }
-        )
+        flow = _make_flow(hass, port=dead_tcp_port, timeout=0.3, fallback_port=udp_gw.port)
+        res = await flow.async_step_user(_user_input(transport=TRANSPORT_TCP))
         assert res["type"] == "create_entry"
         assert res["data"][CONF_TRANSPORT] == TRANSPORT_UDP
         assert res["data"][CONF_PORT] == udp_gw.port
     finally:
         await udp_gw.stop()
 
-    # Case 2: Legacy firmware where UDP is silent and TCP 9999 succeeds -> falls back to TCP!
+    # Case 2: UDP silent and TCP succeeds -> auto-falls back to TCP
     tcp_gw = await FakeTcpGateway([FakeUnit(1, 1)], gw=1).start()
-    dead_udp = await FakeUdpGateway([FakeUnit(1, 1)]).start()
-    dead_udp_port = dead_udp.port
-    await dead_udp.stop()
+    dead_udp_port = unused_localhost_port()
     try:
         probe_tcp = await async_probe_gateway(
             "127.0.0.1",
@@ -204,13 +169,7 @@ async def test_options_flow_updates_and_reloads_entry(hass) -> None:
             ConfigEntry(
                 domain=DOMAIN,
                 title="ZhongHong VRF (127.0.0.1)",
-                data={
-                    CONF_HOST: "127.0.0.1",
-                    CONF_TRANSPORT: TRANSPORT_UDP,
-                    CONF_PORT: fake.port,
-                    CONF_GATEWAY_ADDR: 0,
-                    CONF_UNIT_NAMES: "1-1=餐厅空调",
-                },
+                data=_user_input(port=fake.port, unit_names="1-1=餐厅空调"),
             )
         )
         assert await hass.config_entries.async_setup(entry.entry_id)
@@ -223,13 +182,7 @@ async def test_options_flow_updates_and_reloads_entry(hass) -> None:
         assert form["type"] == "form"
 
         saved = await opt_flow.async_step_init(
-            {
-                CONF_HOST: "127.0.0.1",
-                CONF_TRANSPORT: TRANSPORT_UDP,
-                CONF_PORT: fake.port,
-                CONF_GATEWAY_ADDR: 0,
-                CONF_UNIT_NAMES: "1-1=餐厅空调\n1-2=主卧空调",
-            }
+            _user_input(port=fake.port, unit_names="1-1=餐厅空调\n1-2=主卧空调")
         )
         assert saved["type"] == "create_entry"
         assert saved["data"][CONF_UNIT_NAMES] == "1-1=餐厅空调\n1-2=主卧空调"
@@ -245,10 +198,6 @@ async def test_options_flow_updates_and_reloads_entry(hass) -> None:
 
 async def test_tcp_single_frame_rs485_delayed_gateway_probe_and_hub(hass) -> None:
     """Strict 7-byte single-frame TCP gateway with slow RS485 bus scan succeeds in probe & runtime."""
-    import asyncio
-    from custom_components.zhonghong_local.core.hub import ZhongHongHub
-    from custom_components.zhonghong_local.transport import protocol as P
-
     writes_seen: list[bytes] = []
     fake_unit = FakeUnit(1, 1, on=1, target=25, mode=P.MODE_COOL, fan=0x04, room=26)
     status_frame_bytes = P.build(
@@ -265,7 +214,7 @@ async def test_tcp_single_frame_rs485_delayed_gateway_probe_and_hub(hass) -> Non
                 if not chunk:
                     break
                 writes_seen.append(chunk)
-                # Drop any concatenated multi-frame TCP bursts (>7 bytes) like strict RS485 bridges
+                # Drop concatenated multi-frame TCP bursts (>7 bytes) like strict RS485 bridges
                 if len(chunk) != 7:
                     continue
                 if chunk == P.query_bus(1):
@@ -321,9 +270,6 @@ async def test_tcp_single_frame_rs485_delayed_gateway_probe_and_hub(hass) -> Non
 
 async def test_tcp_probe_answer_bus_false_gw2_and_eof_reconnect(hass) -> None:
     """Cover ST_ALL-only gateways, gw=2 auto-detection, and single-slot EOF reconnect."""
-    import asyncio
-    from custom_components.zhonghong_local.transport import protocol as P
-
     # Case 1: gw=1 answers only ST_ALL (answer_bus=False)
     gw_no_bus = await FakeTcpGateway(
         [FakeUnit(1, 2, on=1, target=24)], gw=1, strict_gw=True
@@ -342,28 +288,14 @@ async def test_tcp_probe_answer_bus_false_gw2_and_eof_reconnect(hass) -> None:
     finally:
         await gw_no_bus.stop()
 
-    # Case 2: gw=2 auto-detection when gateway_addr=0, persisted into payload
+    # Case 2: gw=2 auto-detection when gateway_addr=0 persists detected address in entry data
     gw2 = await FakeTcpGateway(
         [FakeUnit(2, 1, on=0, target=26)], gw=2, strict_gw=True
     ).start()
     try:
-        flow = ZhongHongLocalConfigFlow()
-        flow.hass = hass
-
-        async def _gw2_probe(host: str, transport: str, port: int, gw: int):
-            return await async_probe_gateway(
-                host, transport=transport, port=port, gateway_addr=gw, timeout=1.0
-            )
-
-        flow._async_probe = _gw2_probe  # type: ignore[method-assign]
+        flow = _make_flow(hass, timeout=1.0)
         res2 = await flow.async_step_user(
-            {
-                CONF_HOST: "127.0.0.1",
-                CONF_TRANSPORT: TRANSPORT_TCP,
-                CONF_PORT: gw2.port,
-                CONF_GATEWAY_ADDR: 0,
-                CONF_UNIT_NAMES: "",
-            }
+            _user_input(transport=TRANSPORT_TCP, port=gw2.port)
         )
         assert res2["type"] == "create_entry"
         assert res2["data"][CONF_GATEWAY_ADDR] == 2
@@ -377,9 +309,8 @@ async def test_tcp_probe_answer_bus_false_gw2_and_eof_reconnect(hass) -> None:
     async def handle_eof(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal conn_count
         conn_count += 1
-        idx = conn_count
         try:
-            if idx == 1:
+            if conn_count == 1:
                 writer.close()
                 await asyncio.sleep(0)
                 return

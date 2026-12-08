@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
+from homeassistant.components.climate import HVACMode
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.restore_state import RestoredState
 
-from custom_components.zhonghong_local.transport import protocol as P
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -25,20 +28,9 @@ from custom_components.zhonghong_local.const import (
     FAN_MODES,
     TRANSPORT_UDP,
 )
-from homeassistant.components.climate import HVACMode
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.restore_state import RestoredState
-from tests.fake_gateway import FakeUdpGateway, FakeUnit
-
-
-async def wait_until(predicate, timeout: float = 3.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("Condition not met")
-        await asyncio.sleep(0.01)
+from custom_components.zhonghong_local.core import ZhongHongHub
+from custom_components.zhonghong_local.transport import protocol as P
+from tests.fake_gateway import FakeUdpGateway, FakeUnit, wait_until
 
 
 async def test_climate_modes_7_fan_speeds_suggested_area_and_live_discovery(hass) -> None:
@@ -113,7 +105,7 @@ async def test_climate_modes_7_fan_speeds_suggested_area_and_live_discovery(hass
             assert fake.units[(1, 1)].mode == expected_raw
             assert fake.units[(1, 1)].on == 1
 
-        # Cycle all 7 fan modes + diffuse alias
+        # Cycle all 7 fan modes plus diffuse alias
         for fan_name, expected_raw in (
             (FAN_AUTO, 0x00),
             (FAN_BREEZE, 0x06),
@@ -131,9 +123,7 @@ async def test_climate_modes_7_fan_speeds_suggested_area_and_live_discovery(hass
             await ac_dining.async_set_fan_mode("turbo_nonexistent")
 
         # Combined temperature + hvac_mode call and turn_off / turn_on
-        await ac_master.async_set_temperature(
-            **{ATTR_TEMPERATURE: 23, "hvac_mode": HVACMode.HEAT}
-        )
+        await ac_master.async_set_temperature(temperature=23, hvac_mode=HVACMode.HEAT)
         assert ac_master.hvac_mode == HVACMode.HEAT
         assert ac_master.target_temperature == 23.0
         assert fake.units[(1, 2)].on == 1 and fake.units[(1, 2)].target == 23
@@ -158,7 +148,7 @@ async def test_climate_modes_7_fan_speeds_suggested_area_and_live_discovery(hass
 
 
 async def test_climate_restore_entity_before_gateway_answers(hass) -> None:
-    # Start a silent gateway so initial_sync times out and RestoreEntity provides initial state
+    # Silent gateway lets initial_sync time out so RestoreEntity supplies initial state
     fake = await FakeUdpGateway(
         [FakeUnit(1, 1, on=1, target=24, mode=P.MODE_COOL, fan=0x01, room=25)]
     ).start()
@@ -190,8 +180,6 @@ async def test_climate_restore_entity_before_gateway_answers(hass) -> None:
             )
         }
 
-        from custom_components.zhonghong_local.core import ZhongHongHub
-
         hub = ZhongHongHub(hass, entry)
         hub.cfg.connect_timeout = 0.15
         hub.cfg.backoff_min = 0.05
@@ -207,7 +195,7 @@ async def test_climate_restore_entity_before_gateway_answers(hass) -> None:
         assert ac.current_temperature == 19.5
         assert ac.fan_mode == FAN_BREEZE
 
-        # Now gateway comes online; live state seamlessly overrides restored values!
+        # Gateway comes online; live state overrides restored values
         fake.answer_queries = True
         await wait_until(lambda: hub.connected and hub.units[(1, 1)].has_status)
         assert ac.hvac_mode == HVACMode.COOL

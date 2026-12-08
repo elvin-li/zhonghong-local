@@ -1,7 +1,6 @@
 """Diagnostic sensors for ZhongHong Local VRF (per-unit fault code & gateway RTT)."""
 from __future__ import annotations
 
-from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -18,8 +17,16 @@ from .core import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+    from .core import UnitState
+
+_RTT_DEBOUNCE_S = 1.0
+_RTT_JUMP_MS = 0.5
+_RTT_HEARTBEAT_S = 60.0
 
 
 async def async_setup_entry(
@@ -29,18 +36,19 @@ async def async_setup_entry(
 ) -> None:
     """Set up gateway RTT sensor and per-unit fault code sensors."""
     hub = get_hub(entry)
-    assert hub is not None
+    if hub is None:
+        return
     async_setup_unit_entities(
         hub,
         entry,
         async_add_entities,
-        lambda h, o, i: ZhongHongFaultSensor(h, o, i),
+        ZhongHongFaultSensor,
         extra=(ZhongHongGatewayRttSensor(hub),),
     )
 
 
 class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
-    """Per-indoor-unit VRF fault code sensor (0 = normal)."""
+    """Per-indoor-unit diagnostic fault code sensor (0 when normal, None before initial status)."""
 
     _attr_translation_key = "fault_code"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -51,58 +59,49 @@ class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
     def __init__(self, hub: ZhongHongHub, outdoor: int, indoor: int) -> None:
         super().__init__(hub, outdoor, indoor, unique_suffix="_fault")
         unit = self._unit
-        self._unit_addr = unit.addr_str if unit is not None else f"{outdoor}-{indoor}"
         self._ok_attrs: Mapping[str, Any] = MappingProxyType(
             {
                 "fault_code": 0,
                 "fault_hex": "0x00",
                 "has_fault": False,
-                "unit_address": self._unit_addr,
+                "unit_address": unit.addr_str if unit is not None else f"{outdoor}-{indoor}",
             }
         )
-        self._last_written_sig: tuple[bool, int | None, str | None] | None = None
 
     @property
     def icon(self) -> str:
-        val = self.native_value
-        return "mdi:alert-circle" if val not in (None, 0) else "mdi:check-circle-outline"
+        return "mdi:alert-circle" if self.native_value else "mdi:check-circle-outline"
 
     @property
     def native_value(self) -> int | None:
         unit = self._unit
-        if unit is None or not unit.has_status:
-            return None
-        return unit.error_code
+        return unit.error_code if unit is not None and unit.has_status else None
 
     @property
     def extra_state_attributes(self) -> Mapping[str, Any]:
         unit = self._unit
-        code = unit.error_code if unit is not None else 0
-        fault_text = unit.fault_text if unit is not None else None
+        if unit is None:
+            return self._ok_attrs
+        code = unit.error_code
+        fault_text = unit.fault_text
         if code == 0 and not fault_text:
             return self._ok_attrs
         attrs: dict[str, Any] = {
             "fault_code": code,
             "fault_hex": f"0x{code:02X}",
             "has_fault": code != 0,
-            "unit_address": self._unit_addr,
+            "unit_address": self._ok_attrs["unit_address"],
         }
         if fault_text:
             attrs["manufacturer_fault_code"] = fault_text
         return attrs
 
-    @callback
-    def _handle_hub_update(self) -> None:
-        unit = self._unit
-        sig = (
-            self.available,
-            self.native_value,
+    def _state_signature(self, unit: UnitState | None) -> tuple[bool, int | None, str | None]:
+        return (
+            unit is not None and unit.online,
+            unit.error_code if unit is not None and unit.has_status else None,
             unit.fault_text if unit is not None else None,
         )
-        if sig == self._last_written_sig:
-            return
-        self._last_written_sig = sig
-        self.async_write_ha_state()
 
 
 class ZhongHongGatewayRttSensor(SensorEntity):
@@ -138,20 +137,21 @@ class ZhongHongGatewayRttSensor(SensorEntity):
 
     @property
     def native_value(self) -> float | None:
-        if self._hub.rtt_ms is None:
-            return None
-        return round(self._hub.rtt_ms, 2)
+        rtt = self._hub.rtt_ms
+        return None if rtt is None else round(rtt, 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        ewma = self._hub.rtt_ewma_ms
+        hub = self._hub
+        client = hub.client
+        ewma = hub.rtt_ewma_ms
         return {
             "transport": self._transport,
             "port": self._port,
-            "active_gateway": self._hub.client.active_gateway,
-            "rtt_ewma_ms": round(ewma, 2) if ewma is not None else None,
-            "frames_received": self._hub.client.frames,
-            "sessions": self._hub.client.sessions,
+            "active_gateway": client.active_gateway,
+            "rtt_ewma_ms": None if ewma is None else round(ewma, 2),
+            "frames_received": client.frames,
+            "sessions": client.sessions,
         }
 
     async def async_added_to_hass(self) -> None:
@@ -162,29 +162,35 @@ class ZhongHongGatewayRttSensor(SensorEntity):
 
     @callback
     def _handle_hub_update(self) -> None:
-        now = self._hub._clock()
-        cur = None if self._hub.rtt_ms is None else round(self._hub.rtt_ms, 2)
-        connected = self._hub.connected
-        gw = self._hub.client.active_gateway
-        sessions = self._hub.client.sessions
-        recent = self._last_written_ts is not None and (now - self._last_written_ts) < 1.0
+        """Write state on link/session changes, >=0.5 ms RTT jumps after 1 s, or every 60 s."""
+        hub = self._hub
+        client = hub.client
+        now = hub._clock()
+        raw_rtt = hub.rtt_ms
+        connected = client.connected
+        gw = client.active_gateway
+        sessions = client.sessions
+        last_ts = self._last_written_ts
+        recent = last_ts is not None and (now - last_ts) < _RTT_DEBOUNCE_S
+
+        meta_changed = (
+            self._last_written_connected != connected
+            or self._last_written_gw != gw
+            or self._last_written_sessions != sessions
+            or (raw_rtt is None) != (self._last_written_rtt is None)
+            or last_ts is None
+        )
+        if recent and not meta_changed:
+            return
+
+        cur = None if raw_rtt is None else round(raw_rtt, 2)
         rtt_jump = (
             not recent
             and cur is not None
             and self._last_written_rtt is not None
-            and abs(cur - self._last_written_rtt) >= 0.5
+            and abs(cur - self._last_written_rtt) >= _RTT_JUMP_MS
         )
-
-        should_write = (
-            self._last_written_connected != connected
-            or self._last_written_gw != gw
-            or self._last_written_sessions != sessions
-            or (cur is None) != (self._last_written_rtt is None)
-            or rtt_jump
-            or self._last_written_ts is None
-            or (now - self._last_written_ts) >= 60.0
-        )
-        if not should_write:
+        if not (meta_changed or rtt_jump or (now - last_ts) >= _RTT_HEARTBEAT_S):
             return
 
         self._last_written_rtt = cur

@@ -1,12 +1,20 @@
-"""Loopback UDP (:43708) & TCP (:9999) client and hub integration tests."""
+"""Loopback UDP and TCP client and hub integration tests."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import time
+from itertools import pairwise
+from types import MappingProxyType
+from typing import Any
 
 import pytest
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
+from custom_components.zhonghong_local.climate import ZhongHongClimateEntity
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -18,22 +26,51 @@ from custom_components.zhonghong_local.const import (
     TRANSPORT_UDP,
 )
 from custom_components.zhonghong_local.core import ZhongHongHub
+from custom_components.zhonghong_local.sensor import ZhongHongFaultSensor
 from custom_components.zhonghong_local.transport import (
     GatewayConfig,
+    ZhongHongTcpClient,
     ZhongHongUdpClient,
+)
+from custom_components.zhonghong_local.transport import (
     protocol as P,
 )
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.exceptions import HomeAssistantError
-from tests.fake_gateway import FakeTcpGateway, FakeUdpGateway, FakeUnit, status_frame
+from custom_components.zhonghong_local.transport.client import async_probe_gateway
+from tests.fake_gateway import (
+    FakeTcpGateway,
+    FakeUdpGateway,
+    FakeUnit,
+    bus_frame,
+    status_frame,
+    wait_until,
+)
 
 
-async def wait_until(predicate, timeout: float = 3.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("Condition not satisfied before timeout")
-        await asyncio.sleep(0.01)
+def _noop_frame(_frame: P.Frame) -> None:
+    pass
+
+
+def _make_entry(
+    title: str = "ZhongHong VRF",
+    *,
+    transport: str = TRANSPORT_UDP,
+    port: int = 43708,
+    gateway_addr: int = 0,
+    unit_names: str = "",
+    entry_id: str | None = None,
+) -> ConfigEntry:
+    data: dict[str, Any] = {
+        CONF_HOST: "127.0.0.1",
+        CONF_TRANSPORT: transport,
+        CONF_PORT: port,
+        CONF_GATEWAY_ADDR: gateway_addr,
+    }
+    if unit_names:
+        data[CONF_UNIT_NAMES] = unit_names
+    kw: dict[str, Any] = {"domain": DOMAIN, "title": title, "data": data}
+    if entry_id is not None:
+        kw["entry_id"] = entry_id
+    return ConfigEntry(**kw)
 
 
 async def test_udp_auto_gateway_addr_pacing_and_clean_shutdown(hass) -> None:
@@ -47,18 +84,8 @@ async def test_udp_auto_gateway_addr_pacing_and_clean_shutdown(hass) -> None:
         strict_gw=True,
     ).start()
 
-    # Configure gateway_addr=1 against a strict gw=0 B17 fake to prove auto-adaptation
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong VRF",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_UDP,
-            CONF_PORT: fake.port,
-            CONF_GATEWAY_ADDR: 1,
-            CONF_UNIT_NAMES: "1-1=餐厅空调",
-        },
-    )
+    # Configure gateway_addr=1 against a strict gw=0 B17 fake to verify auto-adaptation
+    entry = _make_entry(port=fake.port, gateway_addr=1, unit_names="1-1=餐厅空调")
     hub = ZhongHongHub(hass, entry, offline_grace=0.15)
     hub.cfg.poll_interval = 0.12
     hub.cfg.probe_timeout = 0.15
@@ -84,11 +111,11 @@ async def test_udp_auto_gateway_addr_pacing_and_clean_shutdown(hass) -> None:
         )
         cmd_times = [
             ts
-            for req, ts in zip(fake.received, fake.received_at)
+            for req, ts in zip(fake.received, fake.received_at, strict=True)
             if len(req) == 7 and req[1] in P.CONTROL_FUNCTIONS
         ]
         assert len(cmd_times) == 4
-        assert all(b - a >= 0.08 for a, b in zip(cmd_times, cmd_times[1:]))
+        assert all(b - a >= 0.08 for a, b in pairwise(cmd_times))
         assert (
             fake.units[(1, 1)].on,
             fake.units[(1, 1)].mode,
@@ -146,16 +173,7 @@ async def test_tcp_push_live_discovery_write_revert_and_grace(hass) -> None:
         strict_gw=True,
     ).start()
 
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong TCP",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_TCP,
-            CONF_PORT: fake.port,
-            CONF_GATEWAY_ADDR: 0,  # auto-detects gw=1 on TCP
-        },
-    )
+    entry = _make_entry("ZhongHong TCP", transport=TRANSPORT_TCP, port=fake.port)
     discovered: list[tuple[int, int]] = []
     hub = ZhongHongHub(hass, entry, confirm_window=0.25, offline_grace=5.0)
     hub.cfg.ack_timeout = 0.25
@@ -169,7 +187,7 @@ async def test_tcp_push_live_discovery_write_revert_and_grace(hass) -> None:
         assert hub.client.active_gateway == 1
         assert fake.max_live == 1
 
-        # Phantom ST_ONE frame not present in authoritative ST_BUS must never create a unit
+        # Phantom ST_ONE frame not present in authoritative ST_BUS never creates a unit
         await fake.push(
             status_frame(
                 1,
@@ -182,13 +200,13 @@ async def test_tcp_push_live_discovery_write_revert_and_grace(hass) -> None:
         assert (9, 9) not in discovered
 
         # Unsolicited push for a real unit present on ST_BUS discovers indoor unit 2-5
-        u25 = FakeUnit(2, 5, on=1, room=23)
-        fake.units[(2, 5)] = u25
-        await fake.push(status_frame(1, P.ST_ONE, [u25]))
+        await fake.push_unit((2, 5), on=1, room=23) if (2, 5) in fake.units else None
+        fake.units[(2, 5)] = FakeUnit(2, 5, on=1, room=23)
+        await fake.push(status_frame(1, P.ST_ONE, [fake.units[(2, 5)]]))
         await wait_until(lambda: (2, 5) in discovered)
         assert hub.units[(2, 5)].room_temp == 23.0
 
-        # Brief TCP drop within offline_grace does NOT mark unit offline
+        # Brief TCP drop within offline_grace keeps units online
         prev_all = len(fake.requests(P.FN_STATUS, P.ST_ALL))
         await fake.drop()
         await wait_until(
@@ -215,8 +233,6 @@ async def test_tcp_push_live_discovery_write_revert_and_grace(hass) -> None:
 async def test_tcp_auto_gateway_fallback_to_gw0_and_probe(
     hass, configured_gw: int
 ) -> None:
-    from custom_components.zhonghong_local.transport.client import async_probe_gateway
-
     fake = await FakeTcpGateway(
         [FakeUnit(1, 1, on=0, target=25, mode=P.MODE_COOL, fan=0x04, room=24)],
         gw=0,
@@ -233,15 +249,11 @@ async def test_tcp_auto_gateway_fallback_to_gw0_and_probe(
     assert probe_res.gateway_addr == 0
     assert probe_res.discovered_units == 1
 
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong TCP gw=0",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_TCP,
-            CONF_PORT: fake.port,
-            CONF_GATEWAY_ADDR: configured_gw,
-        },
+    entry = _make_entry(
+        "ZhongHong TCP gw=0",
+        transport=TRANSPORT_TCP,
+        port=fake.port,
+        gateway_addr=configured_gw,
     )
     hub = ZhongHongHub(hass, entry)
     hub.cfg.connect_timeout = 0.8
@@ -259,16 +271,7 @@ async def test_tcp_auto_gateway_fallback_to_gw0_and_probe(
 
 
 async def test_signed_int8_room_temp_and_fault_sentinels(hass) -> None:
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong Temp",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_UDP,
-            CONF_PORT: 43708,
-            CONF_GATEWAY_ADDR: 0,
-        },
-    )
+    entry = _make_entry("ZhongHong Temp")
     hub = ZhongHongHub(hass, entry)
     hub._ensure_unit(1, 1)
 
@@ -281,7 +284,7 @@ async def test_signed_int8_room_temp_and_fault_sentinels(hass) -> None:
         frame = P.FrameReader(None).feed(raw)[0]
         hub._on_frame(frame)
 
-    # Initial fault sentinels (< -40 or > 100) must be skipped, leaving room_temp=None
+    # Initial fault sentinels (< -40 or > 100) are skipped, keeping room_temp=None
     for sentinel in (0xD7, 0x80, 0x65, 0x7F):
         _push_room(sentinel)
         assert hub.units[(1, 1)].room_temp is None
@@ -298,13 +301,13 @@ async def test_signed_int8_room_temp_and_fault_sentinels(hass) -> None:
         _push_room(raw_room)
         assert hub.units[(1, 1)].room_temp == expected
 
-    # Subsequent fault sentinels must not overwrite the last valid room_temp
+    # Subsequent fault sentinels preserve the last valid room_temp
     for sentinel in (0xD7, 0x80, 0x65, 0x7F):
         _push_room(sentinel)
         assert hub.units[(1, 1)].room_temp == 100.0
 
 
-async def test_concurrent_identical_commands_and_nonblocking_probe(hass) -> None:
+async def test_concurrent_identical_commands_and_nonblocking_probe() -> None:
     fake = await FakeUdpGateway([FakeUnit(1, 1)], gw=0).start()
     cfg = GatewayConfig(
         host="127.0.0.1",
@@ -314,11 +317,11 @@ async def test_concurrent_identical_commands_and_nonblocking_probe(hass) -> None
         min_command_gap=0.15,
         ack_timeout=1.0,
     )
-    client = ZhongHongUdpClient(cfg, on_frame=lambda _f: None)
+    client = ZhongHongUdpClient(cfg, on_frame=_noop_frame)
     await client.start()
     try:
         await wait_until(lambda: client.connected)
-        # Concurrent identical writes both resolve via FIFO ACK queue
+        # Concurrent identical writes resolve via FIFO ACK queue
         rtts = await asyncio.gather(
             client.send_command(P.FN_TARGET, 23, 1, 1),
             client.send_command(P.FN_TARGET, 23, 1, 1),
@@ -326,7 +329,7 @@ async def test_concurrent_identical_commands_and_nonblocking_probe(hass) -> None
         assert len(rtts) == 2 and all(r >= 0.0 for r in rtts)
         assert len(fake.requests(P.FN_TARGET)) == 2
 
-        # Read queries must not block behind min_command_gap command pacing
+        # Read queries do not block behind min_command_gap command pacing
         paced_write = asyncio.create_task(client.send_command(P.FN_TARGET, 24, 1, 1))
         t_q = time.monotonic()
         await client.query_unit(1, 1)
@@ -334,7 +337,7 @@ async def test_concurrent_identical_commands_and_nonblocking_probe(hass) -> None
         assert time.monotonic() - t_q < 0.1
         await paced_write
 
-        # Direct task cancel cleanly shuts down socket transport
+        # Direct task cancel cleanly closes socket transport
         task = client._task
         assert task is not None
         task.cancel()
@@ -350,29 +353,21 @@ async def test_hub_raw_cache_bus_pruning_and_fault_query(hass) -> None:
     u1 = FakeUnit(1, 1, on=1, target=24, error=0, fault_text="")
     u2 = FakeUnit(1, 2, on=0, target=25, error=12, fault_text="P04")
     fake = await FakeUdpGateway([u1, u2], gw=0).start()
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong Cache",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_UDP,
-            CONF_PORT: fake.port,
-            CONF_GATEWAY_ADDR: 0,
-        },
-    )
+    entry = _make_entry("ZhongHong Cache", port=fake.port)
     hub = ZhongHongHub(hass, entry)
     hub.cfg.poll_interval = 0.05
     await hub.async_start(initial_wait=1.0)
     try:
         await wait_until(lambda: (1, 2) in hub.units and hub.units[(1, 2)].fault_text == "P04")
         u1_calls = 0
-        hub.async_add_state_listener((1, 1), lambda: nonlocal_inc())
 
         def nonlocal_inc() -> None:
             nonlocal u1_calls
             u1_calls += 1
 
-        # Steady identical ST_ALL polls must short-circuit without firing unit listeners
+        hub.async_add_state_listener((1, 1), nonlocal_inc)
+
+        # Steady identical ST_ALL polls short-circuit without firing unit listeners
         raw_all = status_frame(0, P.ST_ALL, [u1, u2])
         frame_all = P.decode_datagram(raw_all, 0)[0][0]
         hub._on_frame(frame_all)
@@ -380,8 +375,6 @@ async def test_hub_raw_cache_bus_pruning_and_fault_query(hass) -> None:
         assert u1_calls == 0
 
         # Missing unit in subsequent ST_BUS marks it offline
-        from tests.fake_gateway import bus_frame
-
         hub._on_frame(P.decode_datagram(bus_frame(0, [u1]), 0)[0][0])
         assert hub.units[(1, 1)].online is True
         assert hub.units[(1, 2)].online is False
@@ -391,23 +384,16 @@ async def test_hub_raw_cache_bus_pruning_and_fault_query(hass) -> None:
 
 
 async def test_haif_hi32_real_capture_ignores_offline_slot_and_prunes_orphans(hass) -> None:
-    from homeassistant.helpers import device_registry as dr, entity_registry as er
-
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong HAIF",
+    entry = _make_entry(
+        "ZhongHong HAIF",
+        transport=TRANSPORT_TCP,
+        port=9999,
         entry_id="haif_entry",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_TCP,
-            CONF_PORT: 9999,
-            CONF_GATEWAY_ADDR: 0,
-        },
     )
     dev_reg = dr.async_get(hass)
     ent_reg = er.async_get(hass)
 
-    # Pre-seed legacy default unit 0-0 + untouched kong_diao entity ID + phantom 1-1 device/entity
+    # Seed default unit 0-0 with kong_diao entity IDs plus an orphan 1-1 device/entity
     d00 = dev_reg.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, f"{entry.entry_id}_0_0")},
@@ -465,7 +451,7 @@ async def test_haif_hi32_real_capture_ignores_offline_slot_and_prunes_orphans(ha
     for frame in P.FrameReader(None).feed(capture):
         hub._on_frame(frame)
 
-    # Subsequent phantom ST_ONE frames reusing valid-looking scratch bytes (0x00/0x01) must be ignored
+    # Ignore phantom ST_ONE frames with scratch bytes (0x00/0x01) absent from ST_BUS
     for phantom in (
         FakeUnit(1, 2, on=0, target=26, mode=P.MODE_COOL, fan=0x02, room=18),
         FakeUnit(2, 1, on=1, target=26, mode=P.MODE_COOL, fan=0x02, room=18),
@@ -473,11 +459,15 @@ async def test_haif_hi32_real_capture_ignores_offline_slot_and_prunes_orphans(ha
         for frame in P.FrameReader(1).feed(status_frame(1, P.ST_ONE, [phantom])):
             hub._on_frame(frame)
 
-    # Phantom units appearing in pre-bus ST_ALL must also be evicted when ST_BUS confirms absence
+    # Evict pre-bus ST_ALL units absent from authoritative ST_BUS
     hub._bus_known = False
     hub._on_frame(
         P.FrameReader(1).feed(
-            status_frame(1, P.ST_ALL, [FakeUnit(3, 8, on=0, target=26, mode=P.MODE_COOL, fan=0x02, room=18)])
+            status_frame(
+                1,
+                P.ST_ALL,
+                [FakeUnit(3, 8, on=0, target=26, mode=P.MODE_COOL, fan=0x02, room=18)],
+            )
         )[0]
     )
     assert (3, 8) in hub.units
@@ -509,16 +499,7 @@ async def test_tcp_write_readback_without_gateway_push(hass) -> None:
     ).start()
     fake.push_on_write = False
 
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong Readback",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_TCP,
-            CONF_PORT: fake.port,
-            CONF_GATEWAY_ADDR: 0,
-        },
-    )
+    entry = _make_entry("ZhongHong Readback", transport=TRANSPORT_TCP, port=fake.port)
     hub = ZhongHongHub(hass, entry, confirm_window=0.5, readback_delays=(0.04, 0.12))
     hub.cfg.ack_timeout = 0.25
     await hub.async_start(initial_wait=1.0)
@@ -542,16 +523,7 @@ async def test_tcp_periodic_sync_not_starved_by_heartbeats(hass) -> None:
         strict_gw=True,
     ).start()
 
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong Sync",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_TCP,
-            CONF_PORT: fake.port,
-            CONF_GATEWAY_ADDR: 0,
-        },
-    )
+    entry = _make_entry("ZhongHong Sync", transport=TRANSPORT_TCP, port=fake.port)
     hub = ZhongHongHub(hass, entry)
     hub.cfg.probe_interval = 0.08
     await hub.async_start(initial_wait=1.0)
@@ -583,15 +555,8 @@ async def test_tcp_pre_bus_unsolicited_st_one_waits_for_bus_and_st_all(hass) -> 
     fake.answer_bus = False
     fake.answer_queries = False
 
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong PreBus",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_TCP,
-            CONF_PORT: fake.port,
-            CONF_GATEWAY_ADDR: 1,
-        },
+    entry = _make_entry(
+        "ZhongHong PreBus", transport=TRANSPORT_TCP, port=fake.port, gateway_addr=1
     )
     hub = ZhongHongHub(hass, entry)
     hub.cfg.connect_timeout = 1.0
@@ -599,7 +564,7 @@ async def test_tcp_pre_bus_unsolicited_st_one_waits_for_bus_and_st_all(hass) -> 
     await hub.async_start(initial_wait=0.05)
     try:
         await wait_until(lambda: fake.live == 1)
-        # Unsolicited ST_ONE arriving before ST_BUS must not unblock handshake or spawn phantom unit
+        # Unsolicited ST_ONE before ST_BUS neither unblocks handshake nor creates a unit
         await fake.push(
             status_frame(
                 1,
@@ -622,9 +587,7 @@ async def test_tcp_pre_bus_unsolicited_st_one_waits_for_bus_and_st_all(hass) -> 
 
 
 async def test_gateway_agnostic_5byte_ack_and_0ms_tcp_handshake_eof() -> None:
-    from custom_components.zhonghong_local.transport import ZhongHongTcpClient
-
-    # TCP gateway stamps gw=1 in control echoes even when client addressed gw=0
+    # TCP gateway stamps gw=1 in control echoes even when client addresses gw=0
     fake_tcp = await FakeTcpGateway(
         [FakeUnit(1, 1, on=1, target=25)], gw=1, strict_gw=False
     ).start()
@@ -636,7 +599,7 @@ async def test_gateway_agnostic_5byte_ack_and_0ms_tcp_handshake_eof() -> None:
             gateway_addr=0,
             ack_timeout=0.5,
         ),
-        on_frame=lambda _f: None,
+        on_frame=_noop_frame,
     )
     await tcp_ack.start()
     try:
@@ -649,7 +612,7 @@ async def test_gateway_agnostic_5byte_ack_and_0ms_tcp_handshake_eof() -> None:
         await tcp_ack.stop()
         await fake_tcp.stop()
 
-    # Immediate TCP EOF after query_bus aborts handshake in <0.2s rather than 2.0s timeout
+    # Immediate TCP EOF after query_bus aborts handshake in <0.2s rather than connect_timeout
     closed_calls = 0
 
     async def _close_immediately(
@@ -672,7 +635,7 @@ async def test_gateway_agnostic_5byte_ack_and_0ms_tcp_handshake_eof() -> None:
             connect_timeout=5.0,
             backoff_min=0.05,
         ),
-        on_frame=lambda _f: None,
+        on_frame=_noop_frame,
         on_state=lambda conn, err: errors.append(err) if not conn and err else None,
     )
     await tcp.start()
@@ -687,21 +650,7 @@ async def test_gateway_agnostic_5byte_ack_and_0ms_tcp_handshake_eof() -> None:
 
 
 async def test_shared_device_info_slotted_unsubs_and_mapping_proxy(hass) -> None:
-    from types import MappingProxyType
-
-    from custom_components.zhonghong_local.climate import ZhongHongClimateEntity
-    from custom_components.zhonghong_local.sensor import ZhongHongFaultSensor
-
-    entry = ConfigEntry(
-        domain=DOMAIN,
-        title="ZhongHong Shared",
-        data={
-            CONF_HOST: "127.0.0.1",
-            CONF_TRANSPORT: TRANSPORT_UDP,
-            CONF_PORT: 43708,
-            CONF_UNIT_NAMES: "1-1=客厅空调",
-        },
-    )
+    entry = _make_entry("ZhongHong Shared", unit_names="1-1=客厅空调")
     hub = ZhongHongHub(hass, entry)
     clim = ZhongHongClimateEntity(hub, 1, 1)
     fault = ZhongHongFaultSensor(hub, 1, 1)

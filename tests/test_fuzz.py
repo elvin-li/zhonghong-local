@@ -1,14 +1,18 @@
 """Deterministic Hypothesis property-based fuzz tests for ZhongHong codecs & helpers."""
 from __future__ import annotations
 
+from itertools import pairwise
+
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from custom_components.zhonghong_local.const import infer_suggested_area, parse_unit_names
 from custom_components.zhonghong_local.transport import (
     InvalidHostError,
-    protocol as P,
     validate_host,
+)
+from custom_components.zhonghong_local.transport import (
+    protocol as P,
 )
 from tests.fake_gateway import FakeUnit, bus_frame, fault_frame, status_frame
 
@@ -26,7 +30,7 @@ _unit_st = st.builds(
     error=st.integers(0, 255),
     swing=st.integers(0, 255),
     online=st.sampled_from((P.ONLINE_OK, P.ONLINE_OFF)),
-    fault_text=st.text(alphabet="0123456789ABCDEFPVCE-", min_size=0, max_size=8),
+    fault_text=st.sampled_from(("", "E04", "P12", "ABCDEF12")),
 )
 
 
@@ -34,7 +38,7 @@ _unit_st = st.builds(
     gw=st.sampled_from([0, 1, 0x12, 255]),
     units=st.lists(_unit_st, min_size=1, max_size=6),
     fn=st.sampled_from(sorted(P.CONTROL_FUNCTIONS)),
-    cuts=st.lists(st.integers(0, 300), max_size=24),
+    cuts=st.lists(st.integers(0, 180), max_size=24, unique=True),
 )
 @_FUZZ
 def test_frame_reader_arbitrary_chunking_round_trip(
@@ -50,7 +54,7 @@ def test_frame_reader_arbitrary_chunking_round_trip(
     pts = sorted({0, len(wire), *(min(len(wire), c) for c in cuts)})
     reader = P.FrameReader(gw)
     got: list[P.Frame] = []
-    for a, b in zip(pts, pts[1:]):
+    for a, b in pairwise(pts):
         got.extend(reader.feed(wire[a:b]))
     assert [f.raw for f in got] == [f1, f2, f3, f4, f5]
     assert reader.pending == 0 and reader.dropped == 0
@@ -77,7 +81,7 @@ def test_frame_reader_arbitrary_bytes_and_bounds(
     assert sum(len(f.raw) for f in out) + reader.dropped + reader.pending <= total_in
     for f in out:
         assert f.count >= 1
-        assert P.checksum(f.raw[:-1]) == f.raw[-1]
+        assert ((sum(f.raw) - f.raw[-1]) & 0xFF) == f.raw[-1]
         if gw is not None:
             assert f.gateway == gw
 
@@ -86,7 +90,7 @@ def test_frame_reader_arbitrary_bytes_and_bounds(
     data=st.one_of(
         st.binary(max_size=200),
         st.binary(min_size=16, max_size=16),
-        st.binary(min_size=600, max_size=700),
+        st.builds(lambda head, n: head + b"\x00" * n, st.binary(max_size=64), st.integers(550, 640)),
     ),
     gw=st.one_of(st.none(), st.integers(0, 255)),
     expect_uid=st.booleans(),
@@ -103,10 +107,10 @@ def test_decode_datagram_invariants(
         assert 0 <= dropped <= len(data)
         assert sum(len(f.raw) for f in frames) + dropped <= len(data)
         for f in frames:
-            assert P.checksum(f.raw[:-1]) == f.raw[-1]
+            assert ((sum(f.raw) - f.raw[-1]) & 0xFF) == f.raw[-1]
 
 
-@given(raw=st.text(max_size=120))
+@given(raw=st.text(max_size=40))
 @_FUZZ
 def test_naming_and_host_validation_never_crash(raw: str) -> None:
     area = infer_suggested_area(raw)

@@ -14,10 +14,10 @@
         },
         "data_description": {
           "host": "Local IP address of the ZhongHong VRF gateway, e.g. 10.0.0.9.",
-          "transport": "UDP 43708 is recommended and works on all Keil-EWEB / B17 firmwares (<1 ms RTT). If unsure, wrong mode auto-falls back during verification.",
+          "transport": "UDP 43708 is recommended and works on all Keil-EWEB / B17 firmware (<1 ms RTT). Automatically falls back during verification if the selected protocol does not respond.",
           "port": "Leave 0 to use 43708 for UDP or 9999 for TCP.",
-          "gateway_addr": "Leave 0 to detect gateway address byte automatically (0 or 1).",
-          "unit_names": "Optional one-per-line mapping such as 1-1=Dining Room AC. Indoor units are also discovered automatically from the VRF bus."
+          "gateway_addr": "Leave 0 to detect gateway address byte automatically (0, 1, or 2).",
+          "unit_names": "Optional one-per-line mapping such as 1-1=Dining Room AC. Indoor units are also discovered automatically from the VRF bus. Room prefixes automatically populate Home Assistant suggested areas."
         }
       }
     },
@@ -46,22 +46,22 @@
           "host": "Local IP address of the ZhongHong VRF gateway, e.g. 10.0.0.9.",
           "transport": "UDP 43708 is recommended (<1 ms RTT, no single-client TCP lock-out).",
           "port": "Leave 0 to use 43708 for UDP or 9999 for TCP.",
-          "gateway_addr": "Leave 0 to detect gateway address byte automatically.",
+          "gateway_addr": "Leave 0 to detect gateway address byte automatically (0, 1, or 2).",
           "unit_names": "One per line, e.g. 1-1=Dining Room AC. Room prefixes automatically populate Home Assistant suggested areas."
         }
       }
     },
     "error": {
       "cannot_connect": "Unable to reach the ZhongHong VRF gateway with the new settings.",
-      "invalid_host": "Please enter a valid IPv4/IPv6 address or hostname.",
-      "invalid_unit_names": "Invalid unit name format. Use outdoor-indoor=Name per line, e.g. 1-1=Dining Room AC."
+      "invalid_host": "Please enter a valid IPv4/IPv6 address or hostname (without port or URL prefix).",
+      "invalid_unit_names": "Invalid unit name format. Use one outdoor-indoor=Name pair per line, e.g. 1-1=Dining Room AC."
     }
   },
   "selector": {
     "transport": {
       "options": {
-        "udp": "UDP 43708 (Recommended — all Keil-EWEB / B17 firmwares, <1 ms RTT)",
-        "tcp": "TCP 9999 (Persistent push socket — single client only)"
+        "udp": "UDP 43708 (Recommended — <1 ms RTT)",
+        "tcp": "TCP 9999 (Persistent push socket)"
       }
     }
   },

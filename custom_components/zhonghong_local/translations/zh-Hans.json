@@ -14,9 +14,9 @@
         },
         "data_description": {
           "host": "中弘空调网关的局域网地址，例如 10.0.0.9。",
-          "transport": "强烈推荐 UDP 43708（兼容全部 Keil-EWEB / B17 本地固件，<1 ms 响应，无单连接占满问题）。若选错模式将自动回退探测。",
+          "transport": "推荐使用 UDP 43708（兼容全部 Keil-EWEB / B17 本地固件，<1 ms 响应，无单连接占满问题）。若选错模式将自动回退探测。",
           "port": "保持 0 即自动使用 UDP 43708 或 TCP 9999。",
-          "gateway_addr": "保持 0 即在握手阶段自动识别网关地址字节（0 或 1）。",
+          "gateway_addr": "保持 0 即在握手阶段自动识别网关地址字节（0、1 或 2）。",
           "unit_names": "可选，每行填写一台，例如 1-1=餐厅空调、1-2=书房空调。未填写的室内机也会从总线上自动发现，房间前缀会自动匹配到 Home Assistant 区域。"
         }
       }
@@ -27,7 +27,7 @@
       "invalid_unit_names": "室内机名称格式有误，请按每行“外机-内机=名称”格式填写，例如 1-1=餐厅空调。"
     },
     "abort": {
-      "already_configured": "该中弘中央空调网关已经添加过了。"
+      "already_configured": "该中弘中央空调网关已配置。"
     }
   },
   "options": {
@@ -44,24 +44,24 @@
         },
         "data_description": {
           "host": "中弘空调网关的局域网地址，例如 10.0.0.9。",
-          "transport": "推荐使用 UDP 43708（<1 ms 极速响应，无 TCP 单客户端抢占）。",
+          "transport": "推荐使用 UDP 43708（<1 ms 响应，无 TCP 单客户端抢占）。",
           "port": "保持 0 即自动使用 UDP 43708 或 TCP 9999。",
-          "gateway_addr": "保持 0 即自动识别网关地址。",
+          "gateway_addr": "保持 0 即自动识别网关地址（0、1 或 2）。",
           "unit_names": "每行一台，例如 1-1=餐厅空调。名称前缀（如“餐厅”“主卧”）会自动设置为设备所属区域。"
         }
       }
     },
     "error": {
       "cannot_connect": "使用新设置无法连接到中弘中央空调网关。",
-      "invalid_host": "请输入合法的 IPv4/IPv6 地址或主机名。",
-      "invalid_unit_names": "室内机名称格式有误，请按每行“外机-内机=名称”填写，例如 1-1=餐厅空调。"
+      "invalid_host": "请输入合法的 IPv4/IPv6 地址或主机名（不要包含端口号或 http:// 前缀）。",
+      "invalid_unit_names": "室内机名称格式有误，请按每行“外机-内机=名称”格式填写，例如 1-1=餐厅空调。"
     }
   },
   "selector": {
     "transport": {
       "options": {
-        "udp": "UDP 43708（推荐 — 兼容全部 Keil-EWEB / B17 固件，<1 ms 响应）",
-        "tcp": "TCP 9999（长连接推送 — 仅限单客户端连接）"
+        "udp": "UDP 43708（推荐 — <1 ms 响应）",
+        "tcp": "TCP 9999（长连接推送）"
       }
     }
   },
@@ -73,7 +73,7 @@
             "state": {
               "auto": "自动",
               "breeze": "微风",
-              "diffuse": "微风",
+              "diffuse": "柔风",
               "low": "低速",
               "medium_low": "中低速",
               "medium": "中速",

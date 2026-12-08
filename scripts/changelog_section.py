@@ -6,22 +6,20 @@ Usage:
 """
 from __future__ import annotations
 
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 
 CHANGELOG = Path(__file__).resolve().parent.parent / "CHANGELOG.md"
 
 
 def extract_section(version: str, text: str) -> str:
-    header = re.compile(rf"^## \[{re.escape(version)}\]", re.MULTILINE)
-    match = header.search(text)
+    """Return trimmed markdown body for ``version`` from CHANGELOG text."""
+    pattern = rf"^## \[{re.escape(version)}\][^\n]*(?:\n|$)(.*?)(?=^## |\Z)"
+    match = re.search(pattern, text, re.MULTILINE | re.DOTALL)
     if not match:
         raise SystemExit(f"CHANGELOG.md has no section for [{version}]")
-    rest = text[match.end() :]
-    nxt = re.search(r"^## ", rest, re.MULTILINE)
-    body = rest[: nxt.start()] if nxt else rest
-    return body.split("\n", 1)[1].strip() + "\n"
+    return match.group(1).strip() + "\n"
 
 
 if __name__ == "__main__":

@@ -1,10 +1,10 @@
 """Tests for per-unit fault code sensor and gateway diagnostic RTT sensor."""
 from __future__ import annotations
 
-import asyncio
-import time
+from homeassistant.components.sensor import SensorStateClass
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 
-from custom_components.zhonghong_local.transport import protocol as P
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -14,18 +14,13 @@ from custom_components.zhonghong_local.const import (
     DOMAIN,
     TRANSPORT_UDP,
 )
-from homeassistant.components.sensor import SensorStateClass
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory
-from tests.fake_gateway import FakeUdpGateway, FakeUnit
-
-
-async def wait_until(predicate, timeout: float = 3.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("Condition not met")
-        await asyncio.sleep(0.01)
+from custom_components.zhonghong_local.core import ZhongHongHub
+from custom_components.zhonghong_local.sensor import (
+    ZhongHongFaultSensor,
+    ZhongHongGatewayRttSensor,
+)
+from custom_components.zhonghong_local.transport import protocol as P
+from tests.fake_gateway import FakeUdpGateway, FakeUnit, fault_frame, status_frame, wait_until
 
 
 async def test_fault_code_and_gateway_rtt_sensors(hass) -> None:
@@ -111,13 +106,6 @@ async def test_fault_code_and_gateway_rtt_sensors(hass) -> None:
 
 
 async def test_gateway_rtt_throttling_and_manufacturer_fault_attr(hass) -> None:
-    from custom_components.zhonghong_local.sensor import (
-        ZhongHongFaultSensor,
-        ZhongHongGatewayRttSensor,
-    )
-    from custom_components.zhonghong_local.core import ZhongHongHub
-    from tests.fake_gateway import fault_frame, status_frame
-
     now = 100.0
     entry = ConfigEntry(
         domain=DOMAIN,
@@ -131,17 +119,18 @@ async def test_gateway_rtt_throttling_and_manufacturer_fault_attr(hass) -> None:
 
     rtt_sensor = ZhongHongGatewayRttSensor(hub)
     rtt_writes = 0
-    rtt_sensor.async_write_ha_state = lambda: _inc()  # type: ignore[method-assign]
 
     def _inc() -> None:
         nonlocal rtt_writes
         rtt_writes += 1
 
+    rtt_sensor.async_write_ha_state = _inc  # type: ignore[method-assign]
+
     hub._on_rtt(1.0)
     rtt_sensor._handle_hub_update()
     assert rtt_writes == 1
 
-    # Sub-0.5ms jitter within 15s is throttled
+    # Sub-0.5ms jitter within 60.0s periodic interval is throttled
     now = 101.0
     hub._on_rtt(1.15)
     rtt_sensor._handle_hub_update()

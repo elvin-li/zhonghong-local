@@ -1,13 +1,40 @@
-"""Loopback-only (127.0.0.1) fake ZhongHong UDP & TCP VRF gateways for unit testing."""
+"""Loopback (127.0.0.1) fake ZhongHong UDP & TCP VRF gateways and test helpers."""
 from __future__ import annotations
 
 import asyncio
+import socket
+import time
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
 from custom_components.zhonghong_local.transport import protocol as P
 
+_FN_TO_ATTR: dict[int, str] = {
+    P.FN_POWER: "on",
+    P.FN_TARGET: "target",
+    P.FN_MODE: "mode",
+    P.FN_FAN: "fan",
+    P.FN_SWING: "swing",
+}
 
-@dataclass
+
+async def wait_until(predicate: Callable[[], bool], timeout: float = 3.0) -> None:
+    """Poll *predicate* until truthy or raise AssertionError after *timeout* seconds."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("Condition not met before timeout")
+        await asyncio.sleep(0.01)
+
+
+def unused_localhost_port() -> int:
+    """Bind and close an ephemeral TCP port on 127.0.0.1 and return its number."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@dataclass(slots=True)
 class FakeUnit:
     outdoor: int
     indoor: int
@@ -22,27 +49,27 @@ class FakeUnit:
     fault_text: str = ""
 
     def record(self) -> bytes:
-        return bytes((
-            self.outdoor,
-            self.indoor,
-            self.on,
-            self.target,
-            self.mode,
-            self.fan,
-            self.room,
-            self.error,
-            self.swing,
-            0,
-        ))
+        return bytes(
+            (
+                self.outdoor,
+                self.indoor,
+                self.on,
+                self.target,
+                self.mode,
+                self.fan,
+                self.room,
+                self.error,
+                self.swing,
+                0,
+            )
+        )
 
 
-def status_frame(gw: int, control: int, units: list[FakeUnit]) -> bytes:
-    return P.build(
-        gw, P.FN_STATUS, control, len(units), b"".join(u.record() for u in units)
-    )
+def status_frame(gw: int, control: int, units: Collection[FakeUnit]) -> bytes:
+    return P.build(gw, P.FN_STATUS, control, len(units), b"".join(u.record() for u in units))
 
 
-def bus_frame(gw: int, units: list[FakeUnit]) -> bytes:
+def bus_frame(gw: int, units: Collection[FakeUnit]) -> bytes:
     return P.build(
         gw,
         P.FN_STATUS,
@@ -52,36 +79,77 @@ def bus_frame(gw: int, units: list[FakeUnit]) -> bytes:
     )
 
 
-def fault_frame(gw: int, units: list[FakeUnit]) -> bytes:
+def fault_frame(gw: int, units: Collection[FakeUnit]) -> bytes:
     payload = b"".join(
-        bytes((u.outdoor, u.indoor)) + u.fault_text.encode("ascii", errors="replace")[:8].ljust(8, b"\x00")
+        bytes((u.outdoor, u.indoor))
+        + u.fault_text.encode("ascii", errors="replace")[:8].ljust(8, b"\x00")
         for u in units
     )
     return P.build(gw, P.FN_STATUS, P.ST_FAULT, len(units), payload)
 
 
-class FakeTcpGateway:
-    """Loopback TCP 9999 fake ZhongHong gateway."""
+class _BaseFakeGateway:
+    """Shared fake unit store, request log, and protocol reply builders."""
 
-    def __init__(
-        self, units: list[FakeUnit], gw: int = 1, *, strict_gw: bool = False
-    ) -> None:
+    def __init__(self, units: list[FakeUnit], gw: int, *, strict_gw: bool) -> None:
         self.gw = gw
         self.strict_gw = strict_gw
         self.units = {(u.outdoor, u.indoor): u for u in units}
         self.received: list[bytes] = []
         self.received_at: list[float] = []
-        self.connections = 0
-        self.live = 0
-        self.max_live = 0
         self.echo = True
-        self.push_on_write = True
         self.apply_writes = True
         self.answer_queries = True
         self.answer_bus = True
+        self.port = 0
+
+    def requests(self, function: int, control: int | None = None) -> list[bytes]:
+        return [
+            r
+            for r in self.received
+            if len(r) >= 3 and r[1] == function and (control is None or r[2] == control)
+        ]
+
+    def _build_replies(self, req: bytes, *, push_on_write: bool) -> list[bytes]:
+        gw, fn, ctl = req[0], req[1], req[2]
+        if self.strict_gw and gw != self.gw:
+            return []
+        replies: list[bytes] = []
+        if fn == P.FN_STATUS:
+            if not self.answer_queries:
+                return replies
+            if ctl == P.ST_BUS and self.answer_bus:
+                replies.append(bus_frame(self.gw, self.units.values()))
+            elif ctl == P.ST_FAULT:
+                replies.append(fault_frame(self.gw, self.units.values()))
+            elif ctl == P.ST_ALL:
+                replies.append(status_frame(self.gw, P.ST_ALL, self.units.values()))
+            elif ctl == P.ST_ONE and (unit := self.units.get((req[4], req[5]))) is not None:
+                replies.append(status_frame(self.gw, P.ST_ONE, [unit]))
+        elif fn in P.CONTROL_FUNCTIONS:
+            if self.echo:
+                replies.append(P.command(self.gw, fn, ctl, req[4], req[5]))
+            unit = self.units.get((req[4], req[5]))
+            if unit is not None:
+                if self.apply_writes:
+                    setattr(unit, _FN_TO_ATTR[fn], ctl)
+                if push_on_write:
+                    replies.append(status_frame(self.gw, P.ST_ONE, [unit]))
+        return replies
+
+
+class FakeTcpGateway(_BaseFakeGateway):
+    """Loopback fake ZhongHong TCP gateway (ephemeral port by default)."""
+
+    def __init__(
+        self, units: list[FakeUnit], gw: int = 1, *, strict_gw: bool = False
+    ) -> None:
+        super().__init__(units, gw, strict_gw=strict_gw)
+        self.push_on_write = True
+        self.live = 0
+        self.max_live = 0
         self._server: asyncio.base_events.Server | None = None
         self._writers: list[asyncio.StreamWriter] = []
-        self.port = 0
 
     async def start(self, port: int = 0) -> FakeTcpGateway:
         self._server = await asyncio.start_server(self._client, "127.0.0.1", port)
@@ -112,17 +180,9 @@ class FakeTcpGateway:
             setattr(unit, k, v)
         await self.push(status_frame(self.gw, P.ST_ONE, [unit]))
 
-    def requests(self, function: int, control: int | None = None) -> list[bytes]:
-        return [
-            r
-            for r in self.received
-            if r[1] == function and (control is None or r[2] == control)
-        ]
-
     async def _client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        self.connections += 1
         self.live += 1
         self.max_live = max(self.max_live, self.live)
         self._writers.append(writer)
@@ -134,10 +194,15 @@ class FakeTcpGateway:
                     break
                 buf += chunk
                 while len(buf) >= 7:
-                    req, buf = bytes(buf[:7]), buf[7:]
+                    req = bytes(buf[:7])
+                    del buf[:7]
                     self.received.append(req)
                     self.received_at.append(asyncio.get_running_loop().time())
-                    await self._handle(req, writer)
+                    replies = self._build_replies(req, push_on_write=self.push_on_write)
+                    if replies:
+                        for rep in replies:
+                            writer.write(rep)
+                        await writer.drain()
         except (ConnectionError, OSError):
             pass
         finally:
@@ -145,40 +210,6 @@ class FakeTcpGateway:
             if writer in self._writers:
                 self._writers.remove(writer)
             writer.close()
-
-    async def _handle(self, req: bytes, writer: asyncio.StreamWriter) -> None:
-        gw, fn, ctl = req[0], req[1], req[2]
-        if self.strict_gw and gw != self.gw:
-            return
-        reply_gw = self.gw
-        units = list(self.units.values())
-        if fn == P.FN_STATUS:
-            if ctl == P.ST_BUS and self.answer_bus and self.answer_queries:
-                writer.write(bus_frame(reply_gw, units))
-            elif ctl == P.ST_FAULT and self.answer_queries:
-                writer.write(fault_frame(reply_gw, units))
-            elif ctl == P.ST_ALL and self.answer_queries:
-                writer.write(status_frame(reply_gw, P.ST_ALL, units))
-            elif ctl == P.ST_ONE and self.answer_queries:
-                unit = self.units.get((req[4], req[5]))
-                if unit is not None:
-                    writer.write(status_frame(reply_gw, P.ST_ONE, [unit]))
-        elif fn in P.CONTROL_FUNCTIONS:
-            if self.echo:
-                writer.write(P.command(reply_gw, fn, ctl, req[4], req[5]))
-            unit = self.units.get((req[4], req[5]))
-            if unit is not None and self.apply_writes:
-                attr = {
-                    P.FN_POWER: "on",
-                    P.FN_TARGET: "target",
-                    P.FN_MODE: "mode",
-                    P.FN_FAN: "fan",
-                    P.FN_SWING: "swing",
-                }[fn]
-                setattr(unit, attr, ctl)
-            if unit is not None and self.push_on_write:
-                writer.write(status_frame(reply_gw, P.ST_ONE, [unit]))
-        await writer.drain()
 
 
 class _FakeUdpServerProto(asyncio.DatagramProtocol):
@@ -189,8 +220,8 @@ class _FakeUdpServerProto(asyncio.DatagramProtocol):
         self._owner._on_datagram(data, addr)
 
 
-class FakeUdpGateway:
-    """Loopback UDP 43708 fake gateway modelling Keil-EWEB / B17 firmware."""
+class FakeUdpGateway(_BaseFakeGateway):
+    """Loopback fake ZhongHong UDP gateway modeling Keil-EWEB / B17 firmware."""
 
     def __init__(
         self,
@@ -200,20 +231,11 @@ class FakeUdpGateway:
         *,
         strict_gw: bool = False,
     ) -> None:
-        self.gw = gw
+        super().__init__(units, gw, strict_gw=strict_gw)
         self.uid = uid
-        self.strict_gw = strict_gw
-        self.units = {(u.outdoor, u.indoor): u for u in units}
-        self.received: list[bytes] = []
-        self.received_at: list[float] = []
         self.last_peer: tuple[str, int] | None = None
-        self.echo = True
-        self.apply_writes = True
-        self.answer_queries = True
-        self.answer_bus = True
         self.answer_uid = True
         self._transport: asyncio.DatagramTransport | None = None
-        self.port = 0
 
     async def start(self, port: int = 0) -> FakeUdpGateway:
         loop = asyncio.get_running_loop()
@@ -245,15 +267,8 @@ class FakeUdpGateway:
     def push_bus(self) -> None:
         if self._transport is not None and self.last_peer is not None:
             self._transport.sendto(
-                bus_frame(self.gw, list(self.units.values())), self.last_peer
+                bus_frame(self.gw, self.units.values()), self.last_peer
             )
-
-    def requests(self, function: int, control: int | None = None) -> list[bytes]:
-        return [
-            r
-            for r in self.received
-            if len(r) >= 3 and r[1] == function and (control is None or r[2] == control)
-        ]
 
     def _on_datagram(self, req: bytes, addr: tuple[str, int]) -> None:
         self.last_peer = addr
@@ -262,35 +277,9 @@ class FakeUdpGateway:
         tr = self._transport
         if tr is None or len(req) != 7 or P.checksum(req[:6]) != req[6]:
             return
-        gw, fn, ctl = req[0], req[1], req[2]
-        if fn == P.FN_GW_HELLO and gw == 0xFF:
+        if req[1] == P.FN_GW_HELLO and req[0] == 0xFF:
             if self.answer_uid and self.answer_queries:
                 tr.sendto(self.uid, addr)
             return
-        if self.strict_gw and gw != self.gw:
-            return
-        units = list(self.units.values())
-        if fn == P.FN_STATUS:
-            if ctl == P.ST_BUS and self.answer_bus and self.answer_queries:
-                tr.sendto(bus_frame(self.gw, units), addr)
-            elif ctl == P.ST_FAULT and self.answer_queries:
-                tr.sendto(fault_frame(self.gw, units), addr)
-            elif ctl == P.ST_ALL and self.answer_queries:
-                tr.sendto(status_frame(self.gw, P.ST_ALL, units), addr)
-            elif ctl == P.ST_ONE and self.answer_queries:
-                unit = self.units.get((req[4], req[5]))
-                if unit is not None:
-                    tr.sendto(status_frame(self.gw, P.ST_ONE, [unit]), addr)
-        elif fn in P.CONTROL_FUNCTIONS:
-            if self.echo:
-                tr.sendto(P.command(self.gw, fn, ctl, req[4], req[5]), addr)
-            unit = self.units.get((req[4], req[5]))
-            if unit is not None and self.apply_writes:
-                attr = {
-                    P.FN_POWER: "on",
-                    P.FN_TARGET: "target",
-                    P.FN_MODE: "mode",
-                    P.FN_FAN: "fan",
-                    P.FN_SWING: "swing",
-                }[fn]
-                setattr(unit, attr, ctl)
+        for rep in self._build_replies(req, push_on_write=False):
+            tr.sendto(rep, addr)
