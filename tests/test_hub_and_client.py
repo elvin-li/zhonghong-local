@@ -619,3 +619,127 @@ async def test_tcp_pre_bus_unsolicited_st_one_waits_for_bus_and_st_all(hass) -> 
     finally:
         await hub.async_stop()
         await fake.stop()
+
+
+async def test_gateway_agnostic_5byte_ack_and_0ms_tcp_handshake_eof() -> None:
+    from custom_components.zhonghong_local.transport import ZhongHongTcpClient
+
+    # TCP gateway stamps gw=1 in control echoes even when client addressed gw=0
+    fake_tcp = await FakeTcpGateway(
+        [FakeUnit(1, 1, on=1, target=25)], gw=1, strict_gw=False
+    ).start()
+    tcp_ack = ZhongHongTcpClient(
+        GatewayConfig(
+            host="127.0.0.1",
+            transport=TRANSPORT_TCP,
+            port=fake_tcp.port,
+            gateway_addr=0,
+            ack_timeout=0.5,
+        ),
+        on_frame=lambda _f: None,
+    )
+    await tcp_ack.start()
+    try:
+        await wait_until(lambda: tcp_ack.connected and len(fake_tcp.requests(P.FN_STATUS)) >= 1)
+        tcp_ack.active_gateway = 0
+        rtt = await tcp_ack.send_command(P.FN_TARGET, 23, 1, 1)
+        assert rtt >= 0.0
+        assert fake_tcp.units[(1, 1)].target == 23
+    finally:
+        await tcp_ack.stop()
+        await fake_tcp.stop()
+
+    # Immediate TCP EOF after query_bus aborts handshake in <0.2s rather than 2.0s timeout
+    closed_calls = 0
+
+    async def _close_immediately(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal closed_calls
+        closed_calls += 1
+        with contextlib.suppress(Exception):
+            await reader.read(7)
+        writer.close()
+
+    server = await asyncio.start_server(_close_immediately, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    errors: list[str] = []
+    tcp = ZhongHongTcpClient(
+        GatewayConfig(
+            host="127.0.0.1",
+            transport=TRANSPORT_TCP,
+            port=port,
+            connect_timeout=5.0,
+            backoff_min=0.05,
+        ),
+        on_frame=lambda _f: None,
+        on_state=lambda conn, err: errors.append(err) if not conn and err else None,
+    )
+    await tcp.start()
+    try:
+        t0 = time.monotonic()
+        await wait_until(lambda: closed_calls >= 1 and len(errors) >= 1, timeout=0.6)
+        assert time.monotonic() - t0 < 0.35
+    finally:
+        await tcp.stop()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_shared_device_info_slotted_unsubs_and_mapping_proxy(hass) -> None:
+    from types import MappingProxyType
+
+    from custom_components.zhonghong_local.climate import ZhongHongClimateEntity
+    from custom_components.zhonghong_local.sensor import ZhongHongFaultSensor
+
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="ZhongHong Shared",
+        data={
+            CONF_HOST: "127.0.0.1",
+            CONF_TRANSPORT: TRANSPORT_UDP,
+            CONF_PORT: 43708,
+            CONF_UNIT_NAMES: "1-1=客厅空调",
+        },
+    )
+    hub = ZhongHongHub(hass, entry)
+    clim = ZhongHongClimateEntity(hub, 1, 1)
+    fault = ZhongHongFaultSensor(hub, 1, 1)
+
+    assert clim.device_info is fault.device_info
+    assert isinstance(clim.extra_state_attributes, MappingProxyType)
+    assert isinstance(fault.extra_state_attributes, MappingProxyType)
+    with pytest.raises(TypeError):
+        clim.extra_state_attributes["fault_code"] = 99  # type: ignore[index]
+    with pytest.raises(TypeError):
+        fault.extra_state_attributes["fault_code"] = 99  # type: ignore[index]
+
+    unit_calls = 0
+    state_calls = 0
+
+    def _u(_addr: tuple[int, int]) -> None:
+        nonlocal unit_calls
+        unit_calls += 1
+
+    def _s() -> None:
+        nonlocal state_calls
+        state_calls += 1
+
+    unsub_u = hub.async_add_unit_listener(_u)
+    unsub_s = hub.async_add_state_listener((1, 1), _s)
+    assert hasattr(unsub_u, "__slots__") and not hasattr(unsub_u, "__dict__")
+    assert hasattr(unsub_s, "__slots__") and not hasattr(unsub_s, "__dict__")
+
+    hub._notify_new_unit((1, 1))
+    hub._notify_state((1, 1))
+    assert unit_calls == 1 and state_calls == 1
+
+    # Idempotent unsubscribe
+    unsub_u()
+    unsub_u()
+    unsub_s()
+    unsub_s()
+    hub._notify_new_unit((1, 1))
+    hub._notify_state((1, 1))
+    assert unit_calls == 1 and state_calls == 1
+    assert (1, 1) not in hub._state_listeners

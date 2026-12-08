@@ -1,6 +1,8 @@
 """Climate platform for ZhongHong Local VRF indoor units."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.climate import (
@@ -97,12 +99,15 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
     def __init__(self, hub: ZhongHongHub, outdoor: int, indoor: int) -> None:
         super().__init__(hub, outdoor, indoor)
 
-        self._ok_attrs: dict[str, Any] = {
-            "outdoor_addr": outdoor,
-            "indoor_addr": indoor,
-            "unit_address": f"{outdoor}-{indoor}",
-            "fault_code": 0,
-        }
+        unit = self._unit
+        self._ok_attrs: Mapping[str, Any] = MappingProxyType(
+            {
+                "outdoor_addr": outdoor,
+                "indoor_addr": indoor,
+                "unit_address": unit.addr_str if unit is not None else f"{outdoor}-{indoor}",
+                "fault_code": 0,
+            }
+        )
         self._last_written_sig: tuple[Any, ...] | None = None
         self._restored_hvac_mode: HVACMode | None = None
         self._restored_target_temp: float | None = None
@@ -179,7 +184,7 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
         return self._restored_fan_mode
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
+    def extra_state_attributes(self) -> Mapping[str, Any]:
         unit = self._unit
         code = unit.error_code if unit is not None else 0
         if code == 0:

@@ -185,9 +185,19 @@ def test_validate_host() -> None:
     assert validate_host(" 10.0.0.9 ") == "10.0.0.9"
     assert validate_host("192.0.2.10") == "192.0.2.10"
     assert validate_host("[fe80::1]") == "fe80::1"
+    assert validate_host("[FE80:0000::1]") == "fe80::1"
     assert validate_host("vrf-gw.local") == "vrf-gw.local"
 
-    for bad in ("", "   ", "http://10.0.0.9", "10.0.0.9:43708", "999.999.1.1", "bad host"):
+    for bad in (
+        "",
+        "   ",
+        "http://10.0.0.9",
+        "10.0.0.9:43708",
+        "999.999.1.1",
+        "bad host",
+        "[127.0.0.1]",
+        "[not-an-ip]",
+    ):
         with pytest.raises(InvalidHostError):
             validate_host(bad)
 
@@ -320,3 +330,26 @@ def test_fixed_query_frames_and_reader_buffer_shrink() -> None:
     assert hb_reader.resync() == []
     assert hb_reader.heartbeats == 1
     assert hb_reader._buf.__sizeof__() <= 256
+
+
+def test_cursor_scanner_banner_and_memoryview_datagrams() -> None:
+    banner = b"\xaa\x55" + b"\x00" * 1500
+    f1 = P.query_all(1)
+    f2 = status_frame(1, P.ST_ONE, [FakeUnit(1, 1, on=1, room=25)])
+    f3 = P.command(1, P.FN_TARGET, 24, 1, 1)
+    stream = banner + P.HEARTBEAT_BYTES + f1 + f2 + P.HEARTBEAT_BYTES + f3
+    reader = P.FrameReader(1)
+    out = reader.feed(memoryview(stream))
+    assert len(out) == 2
+    assert out[0].statuses()[0].room == 25
+    assert out[1].raw == f3
+    assert reader.heartbeats == 2
+    assert reader.dropped == len(banner)
+    assert reader.pending == 0
+    assert reader._buf.__sizeof__() <= 256
+
+    raw_uid = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
+    frames_mv, uid_mv, drop_mv = P.decode_datagram(memoryview(f2), 1)
+    assert len(frames_mv) == 1 and uid_mv is None and drop_mv == 0
+    frames_ba, uid_ba, drop_ba = P.decode_datagram(bytearray(raw_uid), 0, expect_uid=True)
+    assert frames_ba == [] and uid_ba == raw_uid.hex().upper() and drop_ba == 0

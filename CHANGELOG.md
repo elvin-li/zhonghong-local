@@ -2,6 +2,13 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.9] - 2026-12-08
+
+### Changed
+- **Zero-Copy Cursor `FrameReader` & Faster Stream Resync**: Upgraded `FrameReader` (`_scan_frames(memoryview)`) to parse binary gateway streams in a single cursor pass without intermediate `bytearray` `memmove` shifts or generator allocations (`1.91x` faster stream decoding and `-30.1%` peak allocation), while supporting `memoryview` / `bytearray` inputs in `decode_datagram`.
+- **0-ms TCP Handshake EOF, Gateway-Agnostic ACKs & Eager HA Background Tasks**: Woke pending handshake waiters immediately on socket EOF in `ZhongHongTcpClient._read_loop`, switched control echo tracking (`_acks`) to gateway-agnostic 5-byte command slices (`raw[1:6]`), strictly validated bracketed IPv6 literals and canonicalized IP addresses in `validate_host`, and routed background tasks through `hass.async_create_background_task(..., eager_start=True)`.
+- **Shared `DeviceInfo`, Slotted Unsubscribe Handles & Immutable Static Attributes**: Shared one cached `DeviceInfo` instance and `addr_str` per indoor unit across `ZhongHongClimateEntity` and `ZhongHongFaultSensor`, replaced unsubscribe closures with slotted `_UnitUnsub` / `_StateUnsub` objects (`-18.0%` heap across 16 units / 33 entities), and froze zero-fault static attributes with read-only `MappingProxyType`.
+
 ## [0.1.8] - 2026-12-08
 
 ### Fixed

@@ -1,6 +1,8 @@
 """Diagnostic sensors for ZhongHong Local VRF (per-unit fault code & gateway RTT)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.sensor import SensorEntity, SensorStateClass
@@ -48,13 +50,16 @@ class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
 
     def __init__(self, hub: ZhongHongHub, outdoor: int, indoor: int) -> None:
         super().__init__(hub, outdoor, indoor, unique_suffix="_fault")
-        self._unit_addr = f"{outdoor}-{indoor}"
-        self._ok_attrs: dict[str, Any] = {
-            "fault_code": 0,
-            "fault_hex": "0x00",
-            "has_fault": False,
-            "unit_address": self._unit_addr,
-        }
+        unit = self._unit
+        self._unit_addr = unit.addr_str if unit is not None else f"{outdoor}-{indoor}"
+        self._ok_attrs: Mapping[str, Any] = MappingProxyType(
+            {
+                "fault_code": 0,
+                "fault_hex": "0x00",
+                "has_fault": False,
+                "unit_address": self._unit_addr,
+            }
+        )
         self._last_written_sig: tuple[bool, int | None, str | None] | None = None
 
     @property
@@ -70,7 +75,7 @@ class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
         return unit.error_code
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
+    def extra_state_attributes(self) -> Mapping[str, Any]:
         unit = self._unit
         code = unit.error_code if unit is not None else 0
         fault_text = unit.fault_text if unit is not None else None

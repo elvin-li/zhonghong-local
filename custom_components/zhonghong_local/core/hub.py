@@ -75,6 +75,13 @@ class UnitState:
     raw_status: bytes | None = None
     pending: dict[int, tuple[int, float]] = field(default_factory=dict)
     expire_timer: asyncio.TimerHandle | None = None
+    addr_str: str = field(init=False)
+    device_info: DeviceInfo | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self.addr_str = f"{self.outdoor}-{self.indoor}"
 
     @property
     def addr(self) -> tuple[int, int]:
@@ -82,7 +89,7 @@ class UnitState:
 
     @property
     def address_str(self) -> str:
-        return f"{self.outdoor}-{self.indoor}"
+        return self.addr_str
 
     def _pending_raw(self, fn: int) -> int | None:
         pend = self.pending.get(fn)
@@ -114,6 +121,56 @@ class UnitState:
         return raw if raw is not None else self.swing
 
 
+class _UnitUnsub:
+    """Slotted idempotent unsubscribe handle for unit-discovery listeners."""
+
+    __slots__ = ("_cb", "_hub")
+
+    def __init__(
+        self, hub: ZhongHongHub, cb: Callable[[tuple[int, int]], None]
+    ) -> None:
+        self._hub = hub
+        self._cb = cb
+
+    def __call__(self) -> None:
+        cur = self._hub._unit_listeners
+        try:
+            idx = cur.index(self._cb)
+        except ValueError:
+            return
+        self._hub._unit_listeners = cur[:idx] + cur[idx + 1 :]
+
+
+class _StateUnsub:
+    """Slotted idempotent unsubscribe handle for per-address state listeners."""
+
+    __slots__ = ("_addr", "_cb", "_listeners")
+
+    def __init__(
+        self,
+        listeners: dict[tuple[int, int] | None, tuple[Callable[[], None], ...]],
+        addr: tuple[int, int] | None,
+        cb: Callable[[], None],
+    ) -> None:
+        self._listeners = listeners
+        self._addr = addr
+        self._cb = cb
+
+    def __call__(self) -> None:
+        bucket = self._listeners.get(self._addr)
+        if not bucket:
+            return
+        try:
+            idx = bucket.index(self._cb)
+        except ValueError:
+            return
+        nxt = bucket[:idx] + bucket[idx + 1 :]
+        if nxt:
+            self._listeners[self._addr] = nxt
+        else:
+            self._listeners.pop(self._addr, None)
+
+
 class ZhongHongHub:
     """Manages one ZhongHong VRF gateway and all indoor units on its RS-485 bus."""
 
@@ -137,6 +194,7 @@ class ZhongHongHub:
         "_state_listeners",
         "_stopped",
         "_unit_listeners",
+        "_via_device",
         "cfg",
         "client",
         "entry",
@@ -207,6 +265,7 @@ class ZhongHongHub:
         self._pending_discovery: dict[tuple[int, int], bytes] = {}
         self._rejected_bus_addrs: set[tuple[int, int]] = set()
         self._last_active_gw: int | None = None
+        self._via_device = (DOMAIN, f"{entry.entry_id}_gateway")
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._readback_tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
         self._fault_query_cooldown: float = 0.0
@@ -220,6 +279,7 @@ class ZhongHongHub:
                 on_state=self._on_connection_state,
                 on_rtt=self._on_rtt,
                 clock=clock,
+                task_factory=self._spawn_bg_task,
             )
         else:
             self.client = ZhongHongTcpClient(
@@ -228,15 +288,29 @@ class ZhongHongHub:
                 on_state=self._on_connection_state,
                 on_rtt=self._on_rtt,
                 clock=clock,
+                task_factory=self._spawn_bg_task,
             )
 
         # Pre-register configured units so RestoreEntity restores state on startup
         for addr in sorted(self.unit_names):
             self.units[addr] = UnitState(outdoor=addr[0], indoor=addr[1])
 
+    def _spawn_bg_task(self, coro: Any, name: str) -> asyncio.Task[Any]:
+        bg = getattr(self.hass, "async_create_background_task", None)
+        if callable(bg):
+            try:
+                return bg(coro, name, eager_start=True)
+            except TypeError:
+                return bg(coro, name)
+        loop = asyncio.get_running_loop()
+        try:
+            return loop.create_task(coro, name=name, eager_start=True)
+        except TypeError:
+            return loop.create_task(coro, name=name)
+
     @property
     def gateway_id(self) -> str:
-        return f"{self.entry.entry_id}_gateway"
+        return self._via_device[1]
 
     @property
     def connected(self) -> bool:
@@ -262,10 +336,14 @@ class ZhongHongHub:
         return DeviceInfo(**kw)
 
     def unit_device_info(self, outdoor: int, indoor: int) -> DeviceInfo:
+        addr = (outdoor, indoor)
+        unit = self.units.get(addr)
+        if unit is not None and unit.device_info is not None:
+            return unit.device_info
         name = self.unit_display_name(outdoor, indoor)
         kw: dict[str, Any] = {
             "identifiers": {(DOMAIN, f"{self.entry.entry_id}_{outdoor}_{indoor}")},
-            "via_device": (DOMAIN, self.gateway_id),
+            "via_device": self._via_device,
             "manufacturer": MANUFACTURER,
             "model": UNIT_MODEL,
             "name": name,
@@ -273,7 +351,10 @@ class ZhongHongHub:
         area = infer_suggested_area(name)
         if area:
             kw["suggested_area"] = area
-        return DeviceInfo(**kw)
+        info = DeviceInfo(**kw)
+        if unit is not None:
+            unit.device_info = info
+        return info
 
     def register_gateway_device(self) -> None:
         """Ensure the parent VRF gateway hub device exists in HA's device registry."""
@@ -418,13 +499,7 @@ class ZhongHongHub:
     ) -> Callable[[], None]:
         """Subscribe to newly discovered indoor unit addresses."""
         self._unit_listeners = (*self._unit_listeners, listener)
-
-        def _remove() -> None:
-            cur = self._unit_listeners
-            if listener in cur:
-                self._unit_listeners = tuple(cb for cb in cur if cb is not listener)
-
-        return _remove
+        return _UnitUnsub(self, listener)
 
     def async_add_state_listener(
         self, addr: tuple[int, int] | None, listener: Callable[[], None]
@@ -432,17 +507,7 @@ class ZhongHongHub:
         """Subscribe to state updates for *addr* (or gateway updates when ``None``)."""
         cur = self._state_listeners.get(addr, ())
         self._state_listeners[addr] = (*cur, listener)
-
-        def _remove() -> None:
-            bucket = self._state_listeners.get(addr)
-            if bucket and listener in bucket:
-                nxt = tuple(cb for cb in bucket if cb is not listener)
-                if nxt:
-                    self._state_listeners[addr] = nxt
-                else:
-                    self._state_listeners.pop(addr, None)
-
-        return _remove
+        return _StateUnsub(self._state_listeners, addr, listener)
 
     def _notify_state(self, addr: tuple[int, int] | None) -> None:
         for listener in self._state_listeners.get(addr, ()):
@@ -479,10 +544,13 @@ class ZhongHongHub:
             return
         self._cancel_readback(addr)
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
-        task = loop.create_task(self._async_readback_unit(addr))
+        task = self._spawn_bg_task(
+            self._async_readback_unit(addr),
+            f"{DOMAIN}_readback_{addr[0]}_{addr[1]}",
+        )
         self._readback_tasks[addr] = task
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
@@ -524,11 +592,11 @@ class ZhongHongHub:
         if now < self._bus_query_cooldown:
             return
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
         self._bus_query_cooldown = now + 2.0
-        task = loop.create_task(self._async_query_bus())
+        task = self._spawn_bg_task(self._async_query_bus(), f"{DOMAIN}_bus_query")
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
@@ -543,11 +611,11 @@ class ZhongHongHub:
         if now < self._fault_query_cooldown:
             return
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
         self._fault_query_cooldown = now + 5.0
-        task = loop.create_task(self._async_query_faults())
+        task = self._spawn_bg_task(self._async_query_faults(), f"{DOMAIN}_fault_query")
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
