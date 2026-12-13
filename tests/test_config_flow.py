@@ -8,7 +8,14 @@ import pytest
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.data_entry_flow import AbortFlow
 
-from custom_components.zhonghong_local.config_flow import ZhongHongLocalConfigFlow
+from custom_components.zhonghong_local.config_flow import (
+    ZhongHongLocalConfigFlow,
+    ZhongHongLocalOptionsFlow,
+    _build_schema,
+    _normalize_transport,
+    _parse_bounded_int,
+    _safe_int,
+)
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -338,3 +345,52 @@ async def test_tcp_probe_answer_bus_false_gw2_and_eof_reconnect(hass) -> None:
     finally:
         srv.close()
         await srv.wait_closed()
+
+
+async def test_config_flow_helpers_and_options_validation_errors(hass) -> None:
+    assert _safe_int(None, 7777) == 7777
+    assert _safe_int(True, 7777) == 7777
+    assert _safe_int("8080", 7777) == 8080
+    assert _safe_int("bad", 7777) == 7777
+    assert _normalize_transport(None) == TRANSPORT_UDP
+    assert _normalize_transport(" TCP ") == TRANSPORT_TCP
+    assert _normalize_transport("ws") == TRANSPORT_UDP
+
+    defaults_ok = {k.key: k.default for k in _build_schema({CONF_UNIT_NAMES: {"1-1": "客厅"}}).schema}
+    assert defaults_ok[CONF_UNIT_NAMES] == "1-1=客厅"
+    defaults_bad = {k.key: k.default for k in _build_schema({CONF_UNIT_NAMES: {"bad": "x"}}).schema}
+    assert defaults_bad[CONF_UNIT_NAMES] == ""
+
+    errs: dict[str, str] = {}
+    assert _parse_bounded_int(None, 7777, 65535, errs) == 7777 and errs == {}
+    assert _parse_bounded_int(0, 7777, 65535, errs) == 0 and errs == {}
+    _parse_bounded_int("x", 0, 65535, errs)
+    assert errs["base"] == "cannot_connect"
+    errs.clear()
+    _parse_bounded_int(-1, 0, 65535, errs)
+    assert errs["base"] == "cannot_connect"
+    errs.clear()
+    _parse_bounded_int(65536, 0, 65535, errs)
+    assert errs["base"] == "cannot_connect"
+
+    unattached_res = await ZhongHongLocalOptionsFlow().async_step_init(None)
+    assert unattached_res["type"] == "form"
+
+    entry = hass.config_entries.add_entry(
+        ConfigEntry(
+            domain=DOMAIN,
+            title="OptErr",
+            data={CONF_HOST: "127.0.0.1", CONF_TRANSPORT: TRANSPORT_UDP, CONF_PORT: 43708},
+        )
+    )
+    opt_flow = ZhongHongLocalOptionsFlow()
+    opt_flow.hass = hass
+    opt_flow.handler = entry.entry_id
+    bad_res = await opt_flow.async_step_init(
+        _user_input(host="http://bad/url", port=-1, unit_names="bad")
+    )
+    assert bad_res["type"] == "form"
+    assert bad_res["errors"] == {
+        CONF_UNIT_NAMES: "invalid_unit_names",
+        "base": "cannot_connect",
+    }

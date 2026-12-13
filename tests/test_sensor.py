@@ -5,6 +5,7 @@ from homeassistant.components.sensor import SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 
+from custom_components.zhonghong_local import sensor as sensor_mod
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -14,7 +15,11 @@ from custom_components.zhonghong_local.const import (
     DOMAIN,
     TRANSPORT_UDP,
 )
-from custom_components.zhonghong_local.core import ZhongHongHub
+from custom_components.zhonghong_local.core import (
+    ZhongHongHub,
+    ZhongHongUnitEntity,
+    async_setup_unit_entities,
+)
 from custom_components.zhonghong_local.sensor import (
     ZhongHongFaultSensor,
     ZhongHongGatewayRttSensor,
@@ -200,3 +205,52 @@ async def test_gateway_rtt_throttling_and_manufacturer_fault_attr(hass) -> None:
     hub._on_frame(P.decode_datagram(raw_ok, 0)[0][0])
     assert fault_writes == 3
     assert "manufacturer_fault_code" not in fault_sensor.extra_state_attributes
+
+
+async def test_sensor_missing_unit_and_base_entity_paths(hass) -> None:
+    empty_entry = ConfigEntry(
+        domain=DOMAIN, title="Empty", entry_id="sensor_empty", data={CONF_HOST: "127.0.0.1"}
+    )
+    added: list[object] = []
+    await sensor_mod.async_setup_entry(hass, empty_entry, added.extend)
+    assert added == []
+
+    hub = ZhongHongHub(hass, empty_entry)
+    added_units: list[object] = []
+    async_setup_unit_entities(hub, empty_entry, added_units.extend, ZhongHongUnitEntity)
+    assert added_units == []
+    hub._notify_new_unit((1, 2))
+    hub._notify_new_unit((1, 2))
+    assert len(added_units) == 1
+
+    base_ent = ZhongHongUnitEntity(hub, 1, 1)
+    assert base_ent.available is False
+    unit, _ = hub._ensure_unit(1, 1)
+    assert base_ent.available is True
+    unit.online = False
+    assert base_ent.available is False
+    assert base_ent._state_signature(None) is None
+    base_writes = 0
+
+    def _count_base() -> None:
+        nonlocal base_writes
+        base_writes += 1
+
+    base_ent.async_write_ha_state = _count_base  # type: ignore[method-assign]
+    base_ent._handle_hub_update()
+    base_ent._handle_hub_update()
+    assert base_writes == 2
+
+    missing_fault = ZhongHongFaultSensor(hub, 1, 9)
+    assert missing_fault.extra_state_attributes is missing_fault._ok_attrs
+    assert missing_fault._state_signature(None) == (False, None, None)
+    f_writes = 0
+
+    def _count_f() -> None:
+        nonlocal f_writes
+        f_writes += 1
+
+    missing_fault.async_write_ha_state = _count_f  # type: ignore[method-assign]
+    missing_fault._handle_hub_update()
+    missing_fault._handle_hub_update()
+    assert f_writes == 1

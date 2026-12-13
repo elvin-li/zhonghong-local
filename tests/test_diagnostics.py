@@ -14,6 +14,7 @@ from custom_components.zhonghong_local.const import (
     DOMAIN,
     TRANSPORT_UDP,
 )
+from custom_components.zhonghong_local.core import ZhongHongHub
 from custom_components.zhonghong_local.diagnostics import (
     async_get_config_entry_diagnostics,
 )
@@ -73,3 +74,23 @@ async def test_diagnostics_redacts_host_and_reports_protocol_stats(hass) -> None
         assert await hass.config_entries.async_unload(entry.entry_id)
     finally:
         await fake.stop()
+
+
+async def test_diagnostics_without_hub_and_manufacturer_fault(hass) -> None:
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="GW (10.0.0.5)",
+        entry_id="diag_no_hub",
+        data={CONF_HOST: "10.0.0.5"},
+    )
+    diag_no_hub = await async_get_config_entry_diagnostics(hass, entry)
+    assert "gateway" not in diag_no_hub
+    assert diag_no_hub["entry"]["title"] == "GW (**REDACTED**)"
+
+    hub = ZhongHongHub(hass, entry)
+    entry.runtime_data = hub
+    unit, _ = hub._ensure_unit(1, 1)
+    unit.error_code = 12
+    unit.fault_text = "E12"
+    diag_with_fault = await async_get_config_entry_diagnostics(hass, entry)
+    assert diag_with_fault["units"][0]["manufacturer_fault_code"] == "E12"

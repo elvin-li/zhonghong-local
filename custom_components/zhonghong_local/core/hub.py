@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
-_PINYIN_KONG_DIAO_PATTERN = r"^(climate|sensor)\.kong_diao_(\d+)_(\d+)(.*)$"
+_PINYIN_KONG_DIAO_RE = re.compile(r"^(climate|sensor)\.kong_diao_(\d+)_(\d+)(.*)$")
 
 
 def _tuple_remove(items: tuple[Any, ...], target: Any) -> tuple[Any, ...] | None:
@@ -100,36 +100,40 @@ class UnitState:
         self.addr = (self.outdoor, self.indoor)
         self.addr_str = f"{self.outdoor}-{self.indoor}"
 
-    def _pending_raw(self, fn: int) -> int | None:
-        if not self.pending:
-            return None
-        pend = self.pending.get(fn)
-        return None if pend is None else pend[0]
-
     @property
     def effective_on(self) -> bool | None:
-        raw = self._pending_raw(P.FN_POWER)
-        return bool(raw & 1) if raw is not None else self.on
+        pend = self.pending
+        if pend and (item := pend.get(P.FN_POWER)) is not None:
+            return bool(item[0] & 1)
+        return self.on
 
     @property
     def effective_target_temp(self) -> int | None:
-        raw = self._pending_raw(P.FN_TARGET)
-        return raw if raw is not None else self.target_temp
+        pend = self.pending
+        if pend and (item := pend.get(P.FN_TARGET)) is not None:
+            return item[0]
+        return self.target_temp
 
     @property
     def effective_mode(self) -> int | None:
-        raw = self._pending_raw(P.FN_MODE)
-        return raw if raw is not None else self.mode
+        pend = self.pending
+        if pend and (item := pend.get(P.FN_MODE)) is not None:
+            return item[0]
+        return self.mode
 
     @property
     def effective_fan(self) -> int | None:
-        raw = self._pending_raw(P.FN_FAN)
-        return raw if raw is not None else self.fan
+        pend = self.pending
+        if pend and (item := pend.get(P.FN_FAN)) is not None:
+            return item[0]
+        return self.fan
 
     @property
     def effective_swing(self) -> int:
-        raw = self._pending_raw(P.FN_SWING)
-        return raw if raw is not None else self.swing
+        pend = self.pending
+        if pend and (item := pend.get(P.FN_SWING)) is not None:
+            return item[0]
+        return self.swing
 
 
 class _UnitUnsub:
@@ -310,13 +314,11 @@ class ZhongHongHub:
                 return bg(coro, name, eager_start=True)
             except TypeError:
                 return bg(coro, name)
-        loop = asyncio.get_running_loop()
-        try:
-            return loop.create_task(coro, name=name, eager_start=True)
-        except TypeError:
-            return loop.create_task(coro, name=name)
+        return asyncio.get_running_loop().create_task(coro, name=name)
 
     def _spawn_tracked_task(self, coro_fn: Callable[[], Any], name: str) -> asyncio.Task[Any] | None:
+        if self._stopped:
+            return None
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -380,6 +382,7 @@ class ZhongHongHub:
     async def async_start(self, *, initial_wait: float | None = None) -> None:
         """Register gateway device, normalize default IDs, start client, and await initial sync."""
         self._stopped = False
+        self.initial_sync.clear()
         self.register_gateway_device()
         self.migrate_default_entity_ids()
         await self.client.start()
@@ -389,13 +392,18 @@ class ZhongHongHub:
             else initial_wait
         )
         if wait_s > 0:
-            with contextlib.suppress(TimeoutError):
+            try:
                 await asyncio.wait_for(self.initial_sync.wait(), timeout=wait_s)
+            except TimeoutError:
+                pass
+            except BaseException:
+                await self.async_stop()
+                raise
 
     @staticmethod
     def _parse_addr_suffix(suffix: str) -> tuple[int, int] | None:
         out_s, sep, ind_s = suffix.partition("_")
-        if sep and out_s.isdigit() and ind_s.isdigit():
+        if sep and out_s.isascii() and out_s.isdigit() and ind_s.isascii() and ind_s.isdigit():
             return (int(out_s), int(ind_s))
         return None
 
@@ -422,9 +430,12 @@ class ZhongHongHub:
         ent_reg = er.async_get(self.hass)
         entry_id = self.entry.entry_id
 
+        unit_names = self.unit_names
         for dev in dr.async_entries_for_config_entry(dev_reg, entry_id):
+            if dev.name_by_user is not None or not dev.name or not dev.name.startswith("空调 "):
+                continue
             addr = self._parse_unit_device_addr(dev.identifiers)
-            if addr is None or addr in self.unit_names or dev.name_by_user is not None:
+            if addr is None or addr in unit_names:
                 continue
             out, ind = addr
             if dev.name == f"空调 {out}-{ind}":
@@ -433,12 +444,12 @@ class ZhongHongHub:
         for reg_entry in er.async_entries_for_config_entry(ent_reg, entry_id):
             if reg_entry.name is not None or "kong_diao_" not in reg_entry.entity_id:
                 continue
-            match = re.match(_PINYIN_KONG_DIAO_PATTERN, reg_entry.entity_id)
+            match = _PINYIN_KONG_DIAO_RE.match(reg_entry.entity_id)
             if not match:
                 continue
             domain, out_s, ind_s, suffix = match.groups()
             addr = (int(out_s), int(ind_s))
-            if addr in self.unit_names:
+            if addr in unit_names:
                 continue
             if reg_entry.device_id:
                 dev = dev_reg.async_get(reg_entry.device_id)
@@ -453,7 +464,7 @@ class ZhongHongHub:
         dev_reg = dr.async_get(self.hass)
         ent_reg = er.async_get(self.hass)
         entry_id = self.entry.entry_id
-        keep_addrs = online_bus_addrs | self.units.keys() | self.unit_names.keys()
+        keep_addrs = online_bus_addrs.union(self.units, self.unit_names)
         for dev in dr.async_entries_for_config_entry(dev_reg, entry_id):
             addr = self._parse_unit_device_addr(dev.identifiers)
             if addr is None or addr in keep_addrs:
@@ -471,6 +482,9 @@ class ZhongHongHub:
             ent_reg.async_remove(reg_entry.entity_id)
 
     def _clear_transient_state(self) -> None:
+        for task in self._readback_tasks.values():
+            if not task.done():
+                task.cancel()
         self._readback_tasks.clear()
         self._pending_addrs.clear()
         self._pending_discovery.clear()
@@ -517,7 +531,10 @@ class ZhongHongHub:
         return _StateUnsub(self._state_listeners, addr, listener)
 
     def _notify_state(self, addr: tuple[int, int] | None) -> None:
-        for listener in self._state_listeners.get(addr, ()):
+        listeners = self._state_listeners.get(addr)
+        if not listeners:
+            return
+        for listener in listeners:
             try:
                 listener()
             except Exception:
@@ -644,26 +661,33 @@ class ZhongHongHub:
 
         new_addrs: list[tuple[int, int]] | None = None
         p = frame.payload
+        units = self.units
+        ctl = frame.control
 
-        if frame.control == P.ST_BUS:
-            if len(p) % 3 != 0:
+        if ctl == P.ST_BUS:
+            plen = len(p)
+            if plen % 3 != 0:
                 return
-            for i in range(0, len(p), 3):
-                if p[i + 2] not in (0x00, P.ONLINE_OK, P.ONLINE_OFF):
+            valid_bus = (0x00, P.ONLINE_OK, P.ONLINE_OFF)
+            for i in range(0, plen, 3):
+                if p[i + 2] not in valid_bus:
                     return
             self._last_all_payload = None
             seen_addrs: set[tuple[int, int]] = set()
             online_addrs: set[tuple[int, int]] = set()
-            for i in range(0, len(p), 3):
+            need_fault_query = False
+            online_ok = P.ONLINE_OK
+            pending_discovery = self._pending_discovery
+            for i in range(0, plen, 3):
                 addr = (p[i], p[i + 1])
-                online = p[i + 2] == P.ONLINE_OK
+                online = p[i + 2] == online_ok
                 seen_addrs.add(addr)
                 if online:
                     online_addrs.add(addr)
-                unit = self.units.get(addr)
+                unit = units.get(addr)
                 if unit is None:
-                    cached_rec = self._pending_discovery.pop(addr, None)
                     if online:
+                        cached_rec = pending_discovery.pop(addr, None)
                         unit = self._create_unit(addr)
                         unit.bus_online = True
                         unit.online = True
@@ -679,6 +703,8 @@ class ZhongHongHub:
                                 cached_rec[8],
                             )
                             unit.raw_status = cached_rec
+                            if unit.error_code != 0 and unit.fault_text is None:
+                                need_fault_query = True
                         if new_addrs is None:
                             new_addrs = [unit.addr]
                         else:
@@ -687,6 +713,9 @@ class ZhongHongHub:
                     unit.bus_online = online
                     self._set_unit_online(addr, unit, online)
 
+            if need_fault_query:
+                self._schedule_fault_query()
+
             if seen_addrs:
                 was_bus_known = self._bus_known
                 self._bus_known = True
@@ -694,48 +723,69 @@ class ZhongHongHub:
                 if bus_changed:
                     self._rejected_bus_addrs.clear()
                 self._bus_addrs = online_addrs
-                if self._pending_discovery:
-                    for pend_addr in self._pending_discovery:
-                        if pend_addr not in online_addrs and len(self._rejected_bus_addrs) < 256:
-                            self._rejected_bus_addrs.add(pend_addr)
-                    self._pending_discovery.clear()
+                if pending_discovery:
+                    rejected = self._rejected_bus_addrs
+                    for pend_addr in pending_discovery:
+                        if pend_addr not in online_addrs and len(rejected) < 256:
+                            rejected.add(pend_addr)
+                    pending_discovery.clear()
                 pruned_pre_bus = False
-                for addr, unit in list(self.units.items()):
+                pre_bus_remove: list[tuple[tuple[int, int], UnitState]] | None = None
+                unit_names = self.unit_names
+                for addr, unit in units.items():
                     if (
                         addr not in online_addrs
                         and unit.bus_online is None
-                        and addr not in self.unit_names
+                        and addr not in unit_names
                     ):
-                        _cancel_expire_timer(unit)
-                        self._cancel_readback(addr)
-                        self._pending_addrs.discard(addr)
-                        self.units.pop(addr, None)
-                        pruned_pre_bus = True
+                        if pre_bus_remove is None:
+                            pre_bus_remove = [(addr, unit)]
+                        else:
+                            pre_bus_remove.append((addr, unit))
                     elif addr not in seen_addrs:
                         unit.bus_online = False
                         self._set_unit_online(addr, unit, False)
+                if pre_bus_remove is not None:
+                    for addr, unit in pre_bus_remove:
+                        _cancel_expire_timer(unit)
+                        self._cancel_readback(addr)
+                        self._pending_addrs.discard(addr)
+                        units.pop(addr, None)
+                    pruned_pre_bus = True
                 if not was_bus_known or bus_changed or pruned_pre_bus:
                     self._prune_orphan_registry_devices(online_addrs)
-                if not any(u.online for u in self.units.values()):
+                if not self.initial_sync.is_set() and not any(u.online for u in units.values()):
                     self.initial_sync.set()
 
-        elif frame.control == P.ST_FAULT:
+        elif ctl == P.ST_FAULT:
             self._last_all_payload = None
             for fault in frame.faults():
-                unit = self.units.get(fault.addr)
+                unit = units.get(fault.addr)
                 new_txt = fault.code or None
                 if unit is not None and unit.fault_text != new_txt:
                     unit.fault_text = new_txt
                     self._notify_state(fault.addr)
 
-        elif frame.control in (P.ST_ONE, P.ST_SOME, P.ST_ALL):
+        elif ctl in (P.ST_ONE, P.ST_SOME, P.ST_ALL):
             need_fault_query = False
             need_bus_query = False
+            online_off = P.ONLINE_OFF
+            apply_raw = self._apply_unit_raw
+            notify_state = self._notify_state
+            modes = P.MODES
+            fans = P.FANS
+            temp_min = P.TEMP_MIN
+            temp_max = P.TEMP_MAX
+            bus_known = self._bus_known
+            is_all = ctl == P.ST_ALL
+            pending_discovery = self._pending_discovery
+            rejected_bus = self._rejected_bus_addrs
+            pending_addrs = self._pending_addrs
             for i in range(0, len(p) - 9, 10):
                 addr = (p[i], p[i + 1])
                 raw_power = p[i + 2]
-                unit = self.units.get(addr)
-                if raw_power == P.ONLINE_OFF or raw_power > 0x03:
+                unit = units.get(addr)
+                if raw_power == online_off or raw_power > 0x03:
                     if unit is not None and not unit.pending:
                         self._set_unit_online(addr, unit, False)
                     continue
@@ -750,16 +800,16 @@ class ZhongHongHub:
                 if unit is None:
                     if not (
                         raw_power in (0x00, 0x01, 0x03)
-                        and P.TEMP_MIN <= p[i + 3] <= P.TEMP_MAX
-                        and p[i + 4] in P.MODES
-                        and p[i + 5] in P.FANS
+                        and temp_min <= p[i + 3] <= temp_max
+                        and p[i + 4] in modes
+                        and p[i + 5] in fans
                         and _decode_room_temp(p[i + 6]) is not None
                     ):
                         continue
-                    if self._bus_known or frame.control != P.ST_ALL:
-                        if addr not in self._rejected_bus_addrs:
-                            if len(self._pending_discovery) < 16:
-                                self._pending_discovery[addr] = p[i : i + 9]
+                    if bus_known or not is_all:
+                        if addr not in rejected_bus:
+                            if len(pending_discovery) < 16:
+                                pending_discovery[addr] = p[i : i + 9]
                             need_bus_query = True
                         continue
                     unit = self._create_unit(addr)
@@ -772,7 +822,7 @@ class ZhongHongHub:
                     created = False
 
                 prev_err = unit.error_code
-                changed = self._apply_unit_raw(
+                changed = apply_raw(
                     unit,
                     raw_power,
                     p[i + 3],
@@ -783,8 +833,8 @@ class ZhongHongHub:
                     p[i + 8],
                 )
                 if not unit.pending:
-                    if self._pending_addrs:
-                        self._pending_addrs.discard(addr)
+                    if pending_addrs:
+                        pending_addrs.discard(addr)
                     unit.raw_status = p[i : i + 9]
                 if unit.error_code == 0:
                     if unit.fault_text is not None:
@@ -794,16 +844,22 @@ class ZhongHongHub:
                     need_fault_query = True
 
                 if changed and not created:
-                    self._notify_state(addr)
+                    notify_state(addr)
 
             if need_bus_query:
                 self._schedule_bus_query()
             if need_fault_query:
                 self._schedule_fault_query()
             self._last_all_payload = (
-                p if frame.control == P.ST_ALL and not self._pending_addrs else None
+                p
+                if is_all
+                and not pending_addrs
+                and not pending_discovery
+                and not need_bus_query
+                and not need_fault_query
+                else None
             )
-            if frame.control == P.ST_ALL or self.units:
+            if is_all or units:
                 self.initial_sync.set()
 
         if new_addrs is not None:
@@ -856,18 +912,19 @@ class ZhongHongHub:
             prev_swing = unit.swing
 
         on = bool(raw_power & 1)
+        new_target = target if (P.TEMP_MIN <= target <= P.TEMP_MAX or (target > 0 and unit.target_temp is None)) else unit.target_temp
+        new_mode = mode if mode in P.MODES else unit.mode
+        new_fan = fan if fan in P.FANS else unit.fan
+        room_c = _decode_room_temp(room)
+        new_room = room_c if room_c is not None else unit.room_temp
+
         unit.online = True
         unit.has_status = True
         unit.on = on
-        if P.TEMP_MIN <= target <= P.TEMP_MAX or (target > 0 and unit.target_temp is None):
-            unit.target_temp = target
-        if mode in P.MODES:
-            unit.mode = mode
-        if fan in P.FANS:
-            unit.fan = fan
-        room_c = _decode_room_temp(room)
-        if room_c is not None:
-            unit.room_temp = room_c
+        unit.target_temp = new_target
+        unit.mode = new_mode
+        unit.fan = new_fan
+        unit.room_temp = new_room
         unit.error_code = error
         unit.swing = swing
 
@@ -875,19 +932,20 @@ class ZhongHongHub:
             return (
                 not prev_online
                 or not prev_has_status
-                or unit.on != prev_on
-                or unit.target_temp != prev_target
-                or unit.mode != prev_mode
-                or unit.fan != prev_fan
-                or unit.room_temp != prev_room
-                or unit.error_code != prev_error
-                or unit.swing != prev_swing
+                or on != prev_on
+                or new_target != prev_target
+                or new_mode != prev_mode
+                or new_fan != prev_fan
+                or new_room != prev_room
+                or error != prev_error
+                or swing != prev_swing
             )
 
         now = self._clock()
         power_raw = 1 if on else 0
         for fn in list(pending):
             optimistic_raw, deadline = pending[fn]
+            reported: int | None = None
             if fn == P.FN_POWER:
                 reported = power_raw
             elif fn == P.FN_TARGET:
@@ -898,8 +956,6 @@ class ZhongHongHub:
                 reported = unit.fan
             elif fn == P.FN_SWING:
                 reported = unit.swing
-            else:
-                reported = None
             if reported == optimistic_raw or now >= deadline:
                 del pending[fn]
 
@@ -1027,19 +1083,24 @@ class ZhongHongHub:
             return
 
         deadline = self._clock() + self._confirm_window
+        unit_pending = unit.pending
         for fn, raw_val in commands:
-            unit.pending[fn] = (raw_val, deadline)
+            unit_pending[fn] = (raw_val, deadline)
         unit.raw_status = None
         self._last_all_payload = None
         self._pending_addrs.add(addr)
         self._notify_state(addr)
 
         def _rollback(start_idx: int) -> None:
-            for rev_fn, _ in commands[start_idx:]:
-                unit.pending.pop(rev_fn, None)
-            if unit.pending:
+            for rev_fn, rev_val in commands[start_idx:]:
+                if unit_pending.get(rev_fn) == (rev_val, deadline):
+                    unit_pending.pop(rev_fn, None)
+            if unit_pending:
                 self._arm_pending_timer(unit)
+                self._schedule_readback(addr)
             else:
+                _cancel_expire_timer(unit)
+                self._cancel_readback(addr)
                 self._pending_addrs.discard(addr)
             self._notify_state(addr)
 

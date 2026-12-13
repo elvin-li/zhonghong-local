@@ -17,6 +17,7 @@ from custom_components.zhonghong_local.transport import (
 from tests.fake_gateway import FakeUnit, bus_frame, fault_frame, status_frame
 
 _FUZZ = settings(max_examples=60, deadline=None, derandomize=True, database=None)
+_ZERO_PAD = b"\x00" * 640
 
 _unit_st = st.builds(
     FakeUnit,
@@ -38,7 +39,7 @@ _unit_st = st.builds(
     gw=st.sampled_from([0, 1, 0x12, 255]),
     units=st.lists(_unit_st, min_size=1, max_size=6),
     fn=st.sampled_from(sorted(P.CONTROL_FUNCTIONS)),
-    cuts=st.lists(st.integers(0, 180), max_size=24, unique=True),
+    cuts=st.lists(st.integers(0, 180), max_size=24),
 )
 @_FUZZ
 def test_frame_reader_arbitrary_chunking_round_trip(
@@ -51,7 +52,8 @@ def test_frame_reader_arbitrary_chunking_round_trip(
     f4 = P.command(gw, fn, ctl_val, units[0].outdoor, units[0].indoor)
     f5 = P.build(gw, fn, ctl_val, 0xFF, b"\xff\xff")
     wire = P.HEARTBEAT_BYTES + P.query_all(gw) + f1 + P.HEARTBEAT_BYTES + f2 + f3 + f4 + f5
-    pts = sorted({0, len(wire), *(min(len(wire), c) for c in cuts)})
+    wire_len = len(wire)
+    pts = sorted({0, wire_len, *(c for c in cuts if c < wire_len)})
     reader = P.FrameReader(gw)
     got: list[P.Frame] = []
     for a, b in pairwise(pts):
@@ -90,7 +92,7 @@ def test_frame_reader_arbitrary_bytes_and_bounds(
     data=st.one_of(
         st.binary(max_size=200),
         st.binary(min_size=16, max_size=16),
-        st.builds(lambda head, n: head + b"\x00" * n, st.binary(max_size=64), st.integers(550, 640)),
+        st.builds(lambda head, n: head + _ZERO_PAD[:n], st.binary(max_size=64), st.integers(550, 640)),
     ),
     gw=st.one_of(st.none(), st.integers(0, 255)),
     expect_uid=st.booleans(),

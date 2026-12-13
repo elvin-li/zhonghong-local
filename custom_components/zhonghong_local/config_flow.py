@@ -41,24 +41,59 @@ _TRANSPORT_SELECTOR = SelectSelector(
 _UNIT_NAMES_SELECTOR = TextSelector(TextSelectorConfig(multiline=True))
 
 
+def _safe_int(raw: Any, default: int) -> int:
+    if type(raw) is int:
+        return raw
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_transport(raw: Any) -> str:
+    transport = str(raw).strip().lower() if raw is not None else TRANSPORT_UDP
+    return transport if transport in TRANSPORTS else TRANSPORT_UDP
+
+
 def _build_schema(defaults: Mapping[str, Any] | None = None) -> vol.Schema:
-    vals = defaults or {}
+    if not defaults:
+        return _DEFAULT_SCHEMA
+    vals = defaults
+    host_default = str(raw_host) if (raw_host := vals.get(CONF_HOST)) is not None else ""
+    transport_default = _normalize_transport(vals.get(CONF_TRANSPORT))
+    raw_names = vals.get(CONF_UNIT_NAMES)
+    if isinstance(raw_names, Mapping):
+        try:
+            names_default = format_unit_names(parse_unit_names(raw_names))
+        except ValueError:
+            names_default = ""
+    else:
+        names_default = "" if raw_names is None else str(raw_names)
     return vol.Schema(
         {
-            vol.Required(CONF_HOST, default=str(vals.get(CONF_HOST, ""))): str,
-            vol.Required(
-                CONF_TRANSPORT, default=str(vals.get(CONF_TRANSPORT, TRANSPORT_UDP))
-            ): _TRANSPORT_SELECTOR,
-            vol.Required(CONF_PORT, default=int(vals.get(CONF_PORT, DEFAULT_PORT))): int,
+            vol.Required(CONF_HOST, default=host_default): str,
+            vol.Required(CONF_TRANSPORT, default=transport_default): _TRANSPORT_SELECTOR,
+            vol.Required(CONF_PORT, default=_safe_int(vals.get(CONF_PORT), DEFAULT_PORT)): int,
             vol.Required(
                 CONF_GATEWAY_ADDR,
-                default=int(vals.get(CONF_GATEWAY_ADDR, DEFAULT_GATEWAY_ADDR)),
+                default=_safe_int(vals.get(CONF_GATEWAY_ADDR), DEFAULT_GATEWAY_ADDR),
             ): int,
-            vol.Optional(
-                CONF_UNIT_NAMES, default=str(vals.get(CONF_UNIT_NAMES, ""))
-            ): _UNIT_NAMES_SELECTOR,
+            vol.Optional(CONF_UNIT_NAMES, default=names_default): _UNIT_NAMES_SELECTOR,
         }
     )
+
+
+_DEFAULT_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_HOST, default=""): str,
+        vol.Required(CONF_TRANSPORT, default=TRANSPORT_UDP): _TRANSPORT_SELECTOR,
+        vol.Required(CONF_PORT, default=DEFAULT_PORT): int,
+        vol.Required(CONF_GATEWAY_ADDR, default=DEFAULT_GATEWAY_ADDR): int,
+        vol.Optional(CONF_UNIT_NAMES, default=""): _UNIT_NAMES_SELECTOR,
+    }
+)
 
 
 def _parse_bounded_int(
@@ -79,10 +114,8 @@ def _validate_and_normalize_inputs(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Validate and normalize gateway form inputs before probing."""
     errors: dict[str, str] = {}
-    host = str(user_input.get(CONF_HOST, "")).strip()
-    transport = str(user_input.get(CONF_TRANSPORT, TRANSPORT_UDP)).strip().lower()
-    if transport not in TRANSPORTS:
-        transport = TRANSPORT_UDP
+    host = str(user_input.get(CONF_HOST) or "").strip()
+    transport = _normalize_transport(user_input.get(CONF_TRANSPORT))
 
     port = _parse_bounded_int(user_input.get(CONF_PORT), DEFAULT_PORT, 65535, errors)
     gateway_addr = _parse_bounded_int(

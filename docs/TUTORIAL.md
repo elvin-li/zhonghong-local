@@ -46,7 +46,7 @@
 
 ## 3. 模式、风速与实用 Home Assistant 自动化示例
 
-每台室内机暴露标准 `ClimateEntity`（支持 `RestoreEntity` 重启即刻恢复上次状态）：
+每台室内机暴露标准 `ClimateEntity`（支持 `RestoreEntity` 重启即刻恢复持久化状态）：
 - **运行模式**：`off`（关闭）、`cool`（制冷）、`heat`（制热）、`dry`（除湿）、`fan_only`（送风）、`auto`（自动）；
 - **设定温度**：`16–32 °C`（`1 °C` 步进），实时读取带 `int8` 符号位与异常哨兵过滤的室温；
 - **完整风速档位**：`auto`（自动）、`breeze`（微风）、`low`（低速）、`medium_low`（中低速）、`medium`（中速）、`medium_high`（中高速）、`high`（高速）（协议亦兼容 `diffuse` 柔风译文映射）；

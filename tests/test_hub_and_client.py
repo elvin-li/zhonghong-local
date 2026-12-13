@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections import deque
 from itertools import pairwise
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from homeassistant.config_entries import ConfigEntry
@@ -26,15 +28,15 @@ from custom_components.zhonghong_local.const import (
     TRANSPORT_UDP,
 )
 from custom_components.zhonghong_local.core import ZhongHongHub
+from custom_components.zhonghong_local.core import hub as hub_mod
 from custom_components.zhonghong_local.sensor import ZhongHongFaultSensor
 from custom_components.zhonghong_local.transport import (
     GatewayConfig,
     ZhongHongTcpClient,
     ZhongHongUdpClient,
 )
-from custom_components.zhonghong_local.transport import (
-    protocol as P,
-)
+from custom_components.zhonghong_local.transport import client as client_mod
+from custom_components.zhonghong_local.transport import protocol as P
 from custom_components.zhonghong_local.transport.client import async_probe_gateway
 from tests.fake_gateway import (
     FakeTcpGateway,
@@ -692,3 +694,685 @@ async def test_shared_device_info_slotted_unsubs_and_mapping_proxy(hass) -> None
     hub._notify_state((1, 1))
     assert unit_calls == 1 and state_calls == 1
     assert (1, 1) not in hub._state_listeners
+
+
+class _DummyDatagramTr:
+    def __init__(self, closing: bool = False) -> None:
+        self.sent: list[bytes] = []
+        self.closed = False
+        self._closing = closing
+
+    def sendto(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def test_client_primitives_acks_and_gateway_session_paths() -> None:
+    assert client_mod._resolve_port(TRANSPORT_UDP, 0) == 43708
+    assert client_mod._resolve_port(TRANSPORT_TCP, 0) == 9999
+    assert client_mod._udp_candidates(2) == (2, 0, 1)
+
+    loop = asyncio.get_running_loop()
+    f_pending: asyncio.Future[None] = loop.create_future()
+    client_mod._settle_future(f_pending)
+    assert f_pending.cancelled()
+
+    f_err: asyncio.Future[None] = loop.create_future()
+    f_err.set_exception(OSError("done"))
+    client_mod._settle_future(f_err)
+
+    t_cancel = loop.create_task(asyncio.sleep(10))
+    t_cancel.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await t_cancel
+    assert isinstance(client_mod._propagate_task_error(t_cancel, "cx"), ConnectionError)
+    t_ok = loop.create_task(asyncio.sleep(0))
+    await t_ok
+    assert isinstance(client_mod._propagate_task_error(t_ok, "ok"), ConnectionError)
+
+    bo = client_mod.Backoff(1.0, 4.0, spread=0.0)
+    assert bo._next_delay() == 1.0
+    assert bo.after_session(0.1) == 2.0 and bo.attempt == 2
+    assert bo.after_session(4.0) == 1.0 and bo.attempt == 0
+
+    client_mod.configure_tcp_socket(SimpleNamespace(get_extra_info=lambda _: None))
+
+    f_done: asyncio.Future[int] = loop.create_future()
+    f_done.set_result(42)
+    assert await client_mod.finish_cleanup(f_done) == 42
+
+    t_wait = loop.create_task(client_mod.finish_cleanup(asyncio.sleep(10), grace=0.001))
+    await asyncio.sleep(0)
+    t_wait.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_wait
+
+    # Stale UDP protocol transport filtering
+    events: list[Any] = []
+    tr1 = _DummyDatagramTr()
+    owner = SimpleNamespace(
+        _transport=None,
+        _on_datagram=lambda d: events.append(("d", d)),
+        _on_udp_error=lambda e: events.append(("e", type(e).__name__)),
+    )
+    proto = client_mod._UdpProtocol(owner)
+    proto.connection_made(tr1)  # type: ignore[arg-type]
+    owner._transport = object()
+    proto.datagram_received(b"a", ("127.0.0.1", 1))
+    proto.error_received(OSError("stale"))
+    proto.connection_lost(None)
+    assert events == []
+
+    owner._transport = tr1
+    proto.datagram_received(b"b", ("127.0.0.1", 1))
+    proto.error_received(OSError("boom"))
+    proto.connection_lost(RuntimeError("lost"))
+    proto.connection_lost(None)
+    assert events == [("d", b"b"), ("e", "OSError"), ("e", "RuntimeError"), ("e", "ConnectionResetError")]
+
+    # ACK helpers
+    acks: dict[bytes, deque[asyncio.Future[None]]] = {}
+    client_mod._pop_ack(acks, b"none")
+    c_fut = loop.create_future()
+    c_fut.cancel()
+    ok_fut = loop.create_future()
+    acks[b"k"] = deque([c_fut, ok_fut])
+    client_mod._pop_ack(acks, b"k")
+    assert ok_fut.done() and b"k" not in acks
+
+    bad_discard = loop.create_future()
+    acks[b"d"] = deque([bad_discard])
+    client_mod._discard_ack(acks, b"missing", bad_discard)
+    client_mod._discard_ack(acks, b"d", loop.create_future())
+    client_mod._discard_ack(acks, b"d", bad_discard)
+    assert b"d" not in acks
+
+    p1 = loop.create_future()
+    p2 = loop.create_future()
+    p2.set_result(None)
+    acks[b"f"] = deque([p1, p2])
+    client_mod._fail_all_acks(acks, "down")
+    assert p1.done() and isinstance(p1.exception(), ConnectionError) and not acks
+
+    # Base _GatewaySession hooks, lifecycle, and send_command guards
+    base = client_mod._GatewaySession(
+        GatewayConfig(host="127.0.0.1", ack_timeout=0.005, min_command_gap=0.002),
+        initial_gateway=0,
+        on_frame=_noop_frame,
+        on_state=lambda _c, _e: (_ for _ in ()).throw(RuntimeError("state")),
+    )
+    assert base._dropped_bytes == 0
+    with pytest.raises(NotImplementedError):
+        base._is_link_ready()
+    for coro in (base._send_frame(b"x"), base._session(), base._close_with("x")):
+        with pytest.raises(NotImplementedError):
+            await coro
+
+    now_v = 10.0
+
+    class _StubSess(client_mod._GatewaySession):
+        def __init__(self) -> None:
+            super().__init__(
+                GatewayConfig(host="127.0.0.1", ack_timeout=0.005, min_command_gap=0.002),
+                initial_gateway=0,
+                on_frame=lambda _f: (_ for _ in ()).throw(RuntimeError("frame")),
+                on_state=lambda _c, _e: (_ for _ in ()).throw(RuntimeError("state")),
+                clock=lambda: now_v,
+            )
+            self.ready = True
+            self.sent: list[bytes] = []
+
+        def _is_link_ready(self) -> bool:
+            return self.ready
+
+        async def _send_frame(self, data: bytes) -> float:
+            self.sent.append(data)
+            return now_v
+
+        async def _close_with(self, msg: str) -> None:
+            self.connected = False
+
+        async def _session(self) -> None:
+            raise ValueError()
+
+    sess = _StubSess()
+    assert not sess.running
+    sess._task = loop.create_task(asyncio.sleep(0))
+    await sess._task
+    await sess.start()  # starts task after done task
+    await sess.start()  # duplicate start is a no-op
+    sess._stopped = True
+    await sess.stop()
+    assert not sess.running
+
+    sess.connected = False
+    with pytest.raises(ConnectionError):
+        await sess.send_command(P.FN_POWER, 1, 1, 1)
+
+    sess.connected = True
+    sess.ready = True
+    sess._last_cmd_ts = now_v
+
+    async def _flip_ready() -> None:
+        await asyncio.sleep(0)
+        sess.ready = False
+
+    flip_t = loop.create_task(_flip_ready())
+    with pytest.raises(ConnectionError):
+        await sess.send_command(P.FN_POWER, 1, 1, 1)
+    await flip_t
+
+    sess.ready = True
+    sess._last_cmd_ts = None
+    with pytest.raises(TimeoutError):
+        await sess.send_command(P.FN_POWER, 1, 1, 1)
+
+    long_ctl = P.build(1, P.FN_POWER, 1, 2, b"\x01\x01\x01\x02")
+    sess._emit_frames(P.FrameReader(1).feed(long_ctl))
+    assert sess.frames == 1
+
+
+async def test_udp_client_edge_branches_waiters_and_poll30() -> None:
+    rtts: list[float] = []
+    now_v = 100.0
+    tr = _DummyDatagramTr()
+
+    udp = ZhongHongUdpClient(
+        GatewayConfig(host="127.0.0.1", transport=TRANSPORT_UDP, poll_interval=0.0, connect_timeout=0.1),
+        on_frame=_noop_frame,
+        on_state=lambda _c, _e: None,
+        on_rtt=rtts.append,
+        clock=lambda: now_v,
+    )
+    with pytest.raises(ConnectionError):
+        await udp.query_all()
+    udp._transport = _DummyDatagramTr(closing=True)  # type: ignore[assignment]
+    with pytest.raises(ConnectionError):
+        await udp.query_all()
+    udp._transport = None
+
+    # Stopped during create_endpoint
+    async def _create_and_stop(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
+        udp._stopped = True
+        return tr, client_mod._UdpProtocol(udp)
+
+    udp._create_endpoint = _create_and_stop
+    with pytest.raises(ConnectionError):
+        await udp._session()
+    assert tr.closed is True
+
+    # Waiter guards & error propagation
+    udp._stopped = False
+    loop = asyncio.get_running_loop()
+    f_rx = loop.create_future()
+    f_sl = loop.create_future()
+    f_sl.set_result(None)
+    udp._rx_waiter = f_rx
+    udp._sleep_waiter = f_sl
+    udp._on_udp_error(OSError("first"))
+    udp._on_udp_error(RuntimeError("second"))
+    with contextlib.suppress(OSError):
+        await f_rx
+    assert isinstance(udp._udp_error, OSError)
+    for coro in (udp._wait_rx(0.05), udp._sleep(0.05)):
+        with pytest.raises(OSError):
+            await coro
+
+    udp._udp_error = None
+    udp._got_frame_flag = True
+    await udp._wait_rx(0.05, handshake=True)
+
+    loop.call_soon(udp._clear_waiters)
+    with pytest.raises(asyncio.CancelledError):
+        await udp._await_waiter("_rx_waiter", 0.01)
+
+    # Datagram dedup, raising on_frame, dropped bytes, and initial RTT
+    pkt = status_frame(0, P.ST_ALL, [FakeUnit(1, 1)])
+    udp._on_datagram(b"\xff\xfe")
+    assert udp.dropped_bytes == 2 and udp.frames == 0
+
+    udp._probe_sent_at = None
+    udp._on_datagram(pkt)
+    assert udp.connected is True and rtts == []
+
+    udp.connected = False
+    udp._probe_sent_at = 99.995
+    udp._on_datagram(pkt)
+    assert rtts == [pytest.approx(5.0)]
+
+    # Dedup hit & error suppression
+    frames_before = udp.frames
+    udp._on_datagram(pkt)
+    assert udp.frames == frames_before + 1
+    udp._on_frame = lambda _f: (_ for _ in ()).throw(RuntimeError("cb"))  # type: ignore[assignment]
+    udp._on_datagram(pkt)
+
+    # Poll 30 query_bus and clean exit
+    poll_count = 0
+
+    class _PollTr(_DummyDatagramTr):
+        def sendto(self, data: bytes) -> None:
+            nonlocal poll_count
+            super().sendto(data)
+            if data == P.query_all(0):
+                poll_count += 1
+                loop.call_soon(udp2._on_datagram, pkt)
+            elif data == P.query_bus(0):
+                loop.call_soon(udp2._on_datagram, pkt)
+                if poll_count >= 30:
+                    udp2._stopped = True
+
+    udp2 = ZhongHongUdpClient(
+        GatewayConfig(host="127.0.0.1", transport=TRANSPORT_UDP, poll_interval=0.0, connect_timeout=0.5),
+        on_frame=_noop_frame,
+        on_state=lambda _c, _e: None,
+        clock=lambda: 10.0,
+    )
+    poll_tr = _PollTr()
+
+    async def _create_poll_ep(*_a: Any, **_k: Any) -> tuple[Any, Any]:
+        return poll_tr, client_mod._UdpProtocol(udp2)
+
+    udp2._stopped = False
+    udp2._create_endpoint = _create_poll_ep
+    async with asyncio.timeout(1.0):
+        await udp2._session()
+    assert poll_count >= 30 and any(p == P.query_bus(0) for p in poll_tr.sent)
+
+
+async def test_tcp_client_and_probe_edge_cases(monkeypatch) -> None:
+    now_v = 10.0
+    tcp = ZhongHongTcpClient(
+        GatewayConfig(
+            host="127.0.0.1",
+            transport=TRANSPORT_TCP,
+            port=9999,
+            min_command_gap=0.002,
+            stall_timeout=0.002,
+            probe_interval=0.0,
+            probe_timeout=0.002,
+            max_probe_failures=2,
+        ),
+        on_frame=_noop_frame,
+        on_state=lambda _c, _e: None,
+        clock=lambda: now_v,
+    )
+    with pytest.raises(ConnectionError):
+        await tcp._send_frame(b"x")
+
+    class _FakeWriter:
+        def __init__(self, *, close_on_sleep: bool = False, fail_drain: bool = False) -> None:
+            self.closed = False
+            self.close_on_sleep = close_on_sleep
+            self.fail_drain = fail_drain
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def get_extra_info(self, _k: str) -> None:
+            return None
+
+        def write(self, _d: bytes) -> None:
+            if self.fail_drain:
+                return
+
+        async def drain(self) -> None:
+            if self.fail_drain:
+                raise OSError("drain")
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return
+
+    w_close = _FakeWriter()
+    tcp._writer = w_close  # type: ignore[assignment]
+    tcp._last_tx_ts = now_v
+    asyncio.get_running_loop().call_soon(setattr, w_close, "closed", True)
+    with pytest.raises(ConnectionError):
+        await tcp._send_frame(b"x")
+
+    w_err = _FakeWriter(fail_drain=True)
+    tcp._writer = w_err  # type: ignore[assignment]
+    tcp._last_tx_ts = None
+    with pytest.raises(OSError):
+        await tcp._send_frame(b"x")
+    assert w_err.closed is True
+
+    # _wait_handshake noop branches
+    ev = asyncio.Event()
+    ev.set()
+    t_done = asyncio.create_task(asyncio.sleep(0))
+    await t_done
+    await tcp._wait_handshake(ev, t_done, 0.0)
+
+    # _session stopped right after open_connection
+    w_stop = _FakeWriter()
+    async def _open_and_stop(*_a: Any, **_k: Any) -> tuple[Any, Any]:
+        tcp._stopped = True
+        return asyncio.StreamReader(), w_stop
+
+    tcp._open = _open_and_stop  # type: ignore[assignment]
+    with pytest.raises(ConnectionError):
+        await tcp._session()
+    assert w_stop.closed is True
+
+    # _read_loop stall resync branch
+    tcp._stopped = False
+    class _StallReader:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def read(self, _n: int) -> bytes:
+            self.calls += 1
+            if self.calls == 1:
+                return b"\x01\x50\xff"
+            if self.calls == 2:
+                await asyncio.sleep(0.02)
+            return b""
+
+    with pytest.raises(ConnectionResetError):
+        await tcp._read_loop(_StallReader())  # type: ignore[arg-type]
+
+    # _probe_loop cmd_idle < 0.35 & max_probe_failures timeout (advance fake clock on sleep)
+    tcp._writer = _FakeWriter()  # type: ignore[assignment]
+    tcp._last_sync_at = 0.0
+    tcp._last_cmd_ts = now_v
+    orig_sleep = asyncio.sleep
+
+    async def _advancing_sleep(delay: float) -> None:
+        nonlocal now_v
+        now_v += max(delay, 0.01)
+        await orig_sleep(0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(client_mod.asyncio, "sleep", _advancing_sleep)
+        async with asyncio.timeout(1.0):
+            with pytest.raises(TimeoutError):
+                await tcp._probe_loop()
+
+    # _probe_udp_once UID + error, and silent timeout
+    uid_bytes = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
+    loop = asyncio.get_running_loop()
+
+    async def _ep_uid_then_err(proto_fn, **_kw):
+        p = proto_fn()
+        loop.call_soon(p.datagram_received, uid_bytes, ("127.0.0.1", 43708))
+        loop.call_soon(p.error_received, OSError("icmp"))
+        return _DummyDatagramTr(), p
+
+    monkeypatch.setattr(loop, "create_datagram_endpoint", _ep_uid_then_err)
+    gw_u, uid_u, cnt_u, _ = await client_mod._probe_udp_once("127.0.0.1", 43708, 0, 0.2)
+    assert gw_u == 0 and uid_u == uid_bytes.hex().upper() and cnt_u == 0
+
+    async def _ep_silent(proto_fn, **_kw):
+        p = proto_fn()
+        return _DummyDatagramTr(), p
+
+    monkeypatch.setattr(loop, "create_datagram_endpoint", _ep_silent)
+    with pytest.raises(client_mod.CannotConnectError):
+        await client_mod._probe_udp_once("127.0.0.1", 43708, 0, 0.01)
+
+    # _probe_tcp_once empty status frame, heartbeat, drain OSError, and garbage timeout
+    empty_status = P.build(1, P.FN_STATUS, P.ST_ALL, 0, b"")
+    for payload in (empty_status, b"\x12\x34\xff\xff"):
+        r = asyncio.StreamReader()
+        r.feed_data(payload)
+        r.feed_eof()
+        monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(r, _FakeWriter())))
+        res = await client_mod._probe_tcp_once("127.0.0.1", 9999, 1, 0.3)
+        assert res[0] == 1 and res[2] == 0
+
+    r_bad = asyncio.StreamReader()
+    r_bad.feed_data(b"not-a-valid-frame" * 40)
+    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(r_bad, _FakeWriter(fail_drain=True))))
+    with pytest.raises(client_mod.CannotConnectError):
+        await client_mod._probe_tcp_once("127.0.0.1", 9999, 1, 0.02)
+
+    # async_probe_gateway bounds & dual failure (port=0 remains valid)
+    for bad_kw in ({"port": -1}, {"port": 65536}, {"gateway_addr": 256}):
+        with pytest.raises(client_mod.CannotConnectError):
+            await async_probe_gateway("127.0.0.1", **bad_kw)
+
+    monkeypatch.setattr(client_mod, "_probe_udp_once", AsyncMock(side_effect=OSError("u")))
+    monkeypatch.setattr(client_mod, "_probe_tcp_once", AsyncMock(side_effect=OSError("t")))
+    with pytest.raises(client_mod.CannotConnectError):
+        await async_probe_gateway("127.0.0.1", port=0, timeout=0.05)
+
+
+async def test_hub_lifecycle_frames_and_write_edge_branches(hass, monkeypatch) -> None:
+    now_v = 100.0
+    async def _fake_send(_fn, _val, _out, _ind):
+        return 2.5
+
+    dummy_client = SimpleNamespace(
+        connected=True,
+        active_gateway=0,
+        gateway_uid="",
+        start=AsyncMock(),
+        stop=AsyncMock(),
+        send_command=AsyncMock(side_effect=_fake_send),
+        query_unit=AsyncMock(side_effect=[None, TimeoutError()]),
+        query_all=AsyncMock(side_effect=[TimeoutError(), None]),
+        query_bus=AsyncMock(side_effect=TimeoutError()),
+        query_faults=AsyncMock(side_effect=TimeoutError()),
+        stats=dict,
+    )
+    entry = _make_entry(transport="invalid_proto", unit_names="not_a_mapping")
+    hub = ZhongHongHub(
+        hass,
+        entry,
+        clock=lambda: now_v,
+        client_override=dummy_client,  # type: ignore[arg-type]
+        readback_delays=(),
+    )
+    assert hub.cfg.transport == TRANSPORT_UDP and hub.unit_names == {}
+    assert hub.client is dummy_client
+
+    # Unit creation, effective_swing, listener error isolation & unsub
+    unit, created1 = hub._ensure_unit(1, 1)
+    unit2, created2 = hub._ensure_unit(1, 1)
+    assert created1 is True and created2 is False and unit is unit2
+    unit.pending[P.FN_SWING] = (0x0F, 999.0)
+    assert unit.effective_swing == 0x0F
+    unit.pending.clear()
+
+    good_calls = 0
+    hub.async_add_unit_listener(lambda _a: (_ for _ in ()).throw(RuntimeError("u")))
+    hub.async_add_unit_listener(lambda _a: None)
+    unsub_bad = hub.async_add_state_listener((1, 1), lambda: (_ for _ in ()).throw(RuntimeError("s")))
+    unsub_good = hub.async_add_state_listener((1, 1), lambda: nonlocal_inc())
+
+    def nonlocal_inc() -> None:
+        nonlocal good_calls
+        good_calls += 1
+
+    hub._notify_new_unit((1, 1))
+    hub._notify_state((1, 1))
+    unsub_bad()
+    assert good_calls == 1 and len(hub._state_listeners[(1, 1)]) == 1
+    unsub_good()
+
+    # Background task factory & _stopped guards
+    bg_called: list[str] = []
+    monkeypatch.setattr(
+        hass,
+        "async_create_background_task",
+        lambda coro, name, **_kw: (bg_called.append(name), asyncio.get_running_loop().create_task(coro))[1],
+        raising=False,
+    )
+    t_bg = hub._spawn_tracked_task(lambda: asyncio.sleep(0), "t_bg")
+    assert t_bg is not None and bg_called == ["t_bg"]
+    await t_bg
+    hub._stopped = True
+    assert hub._spawn_tracked_task(lambda: asyncio.sleep(0), "t_stop") is None
+    hub._stopped = False
+
+    # async_start with initial_wait=0 and CancelledError cleanup
+    await hub.async_start(initial_wait=0)
+    rb_task = asyncio.create_task(asyncio.sleep(10))
+    hub._readback_tasks[(1, 1)] = rb_task
+    monkeypatch.setattr(hub.initial_sync, "wait", AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        await hub.async_start(initial_wait=1.0)
+    await asyncio.sleep(0)
+    assert dummy_client.stop.await_count >= 1 and rb_task.cancelled()
+
+    # Registry migration & orphan pruning edge branches
+    hub._stopped = False
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    dev_reg.async_get_or_create(config_entry_id=entry.entry_id, identifiers={("other", "x")}, name="Foreign")
+    d_user = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{entry.entry_id}_0_0")}, name="空调 0-0"
+    )
+    dev_reg.async_update_device(d_user.id, name_by_user="Mine")
+    dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{entry.entry_id}_0_1")}, name="空调 0-1"
+    )
+    hub.unit_names[(0, 1)] = "Room"
+    ent_reg.async_get_or_create("climate", DOMAIN, f"{entry.entry_id}_0_2", suggested_object_id="kong_diao_0_2", config_entry_id=entry.entry_id)
+    ent_reg.async_get_or_create("climate", DOMAIN, f"{entry.entry_id}_0_2_dup", suggested_object_id="ac_0_2", config_entry_id=entry.entry_id)
+    ent_reg.async_get_or_create("switch", DOMAIN, f"{entry.entry_id}_0_3", suggested_object_id="kong_diao_0_3", config_entry_id=entry.entry_id)
+    ent_reg.async_get_or_create("climate", DOMAIN, "foreign_uid", suggested_object_id="foreign_x", config_entry_id=entry.entry_id)
+    ent_reg.async_get_or_create("climate", DOMAIN, f"{entry.entry_id}_9_9", suggested_object_id="orphan_9_9", config_entry_id=entry.entry_id)
+    hub.migrate_default_entity_ids()
+    hub._prune_orphan_registry_devices({(0, 0), (0, 2)})
+    assert ent_reg.async_get("climate.orphan_9_9") is None
+
+    # Readback full loop, bus/fault cooldowns & error suppression
+    hub._readback_delays = (0.001, 0.002)
+    monkeypatch.setattr(hub_mod.asyncio, "sleep", AsyncMock())
+    unit.pending[P.FN_TARGET] = (24, 999.0)
+    await hub._async_readback_unit((1, 1))
+    assert (1, 1) not in hub._readback_tasks
+    unit.pending.clear()
+
+    dummy_client.connected = False
+    hub._schedule_fault_query()
+    dummy_client.connected = True
+    hub._schedule_fault_query()
+    hub._schedule_fault_query()
+    await hub._async_query_bus()
+    await hub._async_query_faults()
+
+    # Frame handling edge branches: gw change on cached ST_ALL, invalid ST_BUS, pending discovery fault, offline 0xFF
+    gw_notifies = 0
+    hub.async_add_state_listener(None, lambda: _inc_gw())
+
+    def _inc_gw() -> None:
+        nonlocal gw_notifies
+        gw_notifies += 1
+
+    st_all = status_frame(0, P.ST_ALL, [FakeUnit(1, 1, on=1, target=25, room=26)])
+    f_all = P.decode_datagram(st_all, 0)[0][0]
+    hub._on_frame(f_all)
+    hub._bus_known = False
+    dummy_client.active_gateway = 1
+    hub._on_frame(f_all)
+    assert gw_notifies >= 1
+
+    for bad_bus in (b"\x01\x01", bytes((1, 1, 0x03)), b""):
+        hub._on_frame(P.Frame(0, P.FN_STATUS, P.ST_BUS, 1, bad_bus, b""))
+    assert hub._bus_known is False
+
+    # ST_ONE with error -> pending_discovery -> ST_BUS brings unit online with deferred fault query
+    st_one_err = status_frame(0, P.ST_ONE, [FakeUnit(2, 1, on=1, target=25, room=26, error=5)])
+    hub._on_frame(P.decode_datagram(st_one_err, 0)[0][0])
+    assert (2, 1) in hub._pending_discovery
+    hub._on_frame(P.Frame(0, P.FN_STATUS, P.ST_BUS, 2, bytes((2, 1, P.ONLINE_OK, 0, 0, P.ONLINE_OFF)), b""))
+    assert (2, 1) in hub.units and hub.units[(2, 1)].error_code == 5
+
+    # 0xFF offline slot updates idle unit and leaves pending unit online
+    hub._ensure_unit(1, 1)
+    unit_pend, _ = hub._ensure_unit(1, 2)
+    unit_pend.online = True
+    unit_pend.pending[P.FN_POWER] = (1, 999.0)
+    off_payload = bytes((1, 1, 0xFF, 25, 1, 0, 26, 0, 0, 0)) + bytes((1, 2, 0xFF, 25, 1, 0, 26, 0, 0, 0))
+    hub._on_frame(P.Frame(0, P.FN_STATUS, P.ST_SOME, 2, off_payload, b""))
+    assert hub.units[(1, 1)].online is False and unit_pend.online is True
+
+    # Invalid slot skipped during pre-bus multi-create ST_ALL
+    hub._bus_known = False
+    hub.units.clear()
+    inv_plus_valid = (
+        bytes((3, 1, 0x00, 0xFF, 1, 0, 26, 0, 0, 0))
+        + bytes((3, 2, 0x01, 24, 1, 0, 26, 0, 0, 0))
+        + bytes((3, 3, 0x01, 25, 1, 0, 26, 0, 0, 0))
+    )
+    hub._on_frame(P.Frame(0, P.FN_STATUS, P.ST_ALL, 3, inv_plus_valid, b""))
+    assert (3, 1) not in hub.units and (3, 2) in hub.units and (3, 3) in hub.units
+
+    # Expiry, _on_rtt error clear, and write validation/rollback/CancelledError
+    u32 = hub.units[(3, 2)]
+    u32.pending = {P.FN_TARGET: (20, 105.0), P.FN_FAN: (0x01, 110.0), P.FN_SWING: (0x0F, 120.0)}
+    hub._expire_pending(u32)  # now_v=100.0 -> expired_any False
+    now_v = 106.0
+    hub._expire_pending(u32)  # removes FN_TARGET only
+    assert P.FN_TARGET not in u32.pending and P.FN_FAN in u32.pending
+    now_v = 125.0
+    hub._expire_pending(u32)
+    assert not u32.pending
+
+    hub.last_error = "stale"
+    hub._on_rtt(2.5)
+    assert hub.last_error == ""
+
+    with pytest.raises(HomeAssistantError):
+        await hub.async_write_unit(9, 9, on=True)
+    with pytest.raises(HomeAssistantError):
+        await hub.async_write_unit(3, 2, mode=0x99)
+    with pytest.raises(HomeAssistantError):
+        await hub.async_write_unit(3, 2, fan=0x99)
+    with pytest.raises(HomeAssistantError):
+        await hub.async_write_unit(3, 2, swing=256)
+    await hub.async_write_unit(3, 2)  # no-op
+
+    dummy_client.connected = False
+    with pytest.raises(HomeAssistantError):
+        await hub.async_write_unit(3, 2, on=True)
+    hub._mark_all_offline()  # early return if already offline
+
+    dummy_client.connected = True
+    async def _fail_second(fn: int, *_a: Any) -> float:
+        if fn == P.FN_TARGET:
+            # Overwrite pending token to test mismatch preservation during rollback
+            u32.pending[P.FN_TARGET] = (28, 999.0)
+            raise OSError("io")
+        return 1.0
+
+    dummy_client.send_command = AsyncMock(side_effect=_fail_second)
+    with pytest.raises(HomeAssistantError):
+        await hub.async_write_unit(3, 2, on=True, target_temp=22, swing=0x0F)
+    assert u32.pending[P.FN_TARGET] == (28, 999.0) and P.FN_SWING not in u32.pending
+
+    u32.pending.clear()
+    dummy_client.send_command = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await hub.async_write_unit(3, 2, on=True)
+    assert not u32.pending
+
+
+def test_hub_sync_fallbacks_without_running_loop(hass) -> None:
+    entry = _make_entry("SyncFallback")
+    hub = ZhongHongHub(hass, entry)
+    unit, _ = hub._ensure_unit(1, 1)
+    unit.online = True
+    unit.pending[P.FN_TARGET] = (22, 10.0)
+    hub._arm_pending_timer(unit)
+    assert unit.expire_timer is None
+
+    hub.client.connected = True
+    hub._mark_all_offline()
+    assert unit.online is True
+
+    hub.client.connected = False
+    hub._on_connection_state(False, "drop")
+    assert unit.online is False and hub.last_error == "drop"
+    hub._on_connection_state(False, "")

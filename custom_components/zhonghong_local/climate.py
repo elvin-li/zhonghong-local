@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -68,10 +69,11 @@ _VALID_HVAC_BY_VALUE: dict[str, HVACMode] = {mode.value: mode for mode in _HVAC_
 
 
 def _try_float(val: Any) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     with contextlib.suppress(TypeError, ValueError):
-        return float(val)
+        parsed = float(val)
+        return parsed if math.isfinite(parsed) else None
     return None
 
 
@@ -141,7 +143,11 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
             return
 
         last_state = await self.async_get_last_state()
-        if last_state is None or last_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        unit = self._unit
+        if (unit is not None and unit.has_status) or last_state is None or last_state.state in (
+            STATE_UNAVAILABLE,
+            STATE_UNKNOWN,
+        ):
             return
 
         restored_mode = _VALID_HVAC_BY_VALUE.get(last_state.state)
@@ -165,14 +171,13 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
         on = unit.effective_on
         if on is False:
             return HVACMode.OFF
+        restored = self._restored_hvac_mode
         if on is True:
-            mode_byte = unit.effective_mode
-            if mode_byte is not None and (mode := RAW_TO_HVAC_MODE.get(mode_byte)) is not None:
+            mode = RAW_TO_HVAC_MODE.get(unit.effective_mode)  # type: ignore[arg-type]
+            if mode is not None:
                 return mode
-            if self._restored_hvac_mode not in (None, HVACMode.OFF):
-                return self._restored_hvac_mode
-            return HVACMode.COOL
-        return self._restored_hvac_mode
+            return restored if restored not in (None, HVACMode.OFF) else HVACMode.COOL
+        return restored
 
     def _target_temp_for(self, unit: UnitState | None) -> float | None:
         if unit is not None and (target := unit.effective_target_temp) is not None:
@@ -214,13 +219,22 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
         return {**self._ok_attrs, "fault_code": code}
 
     def _state_signature(self, unit: UnitState | None) -> tuple[Any, ...]:
+        if unit is None:
+            return (
+                False,
+                None,
+                self._restored_target_temp,
+                self._restored_current_temp,
+                self._restored_fan_mode,
+                0,
+            )
         return (
-            unit is not None and unit.online,
+            unit.online,
             self._hvac_mode_for(unit),
             self._target_temp_for(unit),
             self._current_temp_for(unit),
             self._fan_mode_for(unit),
-            unit.error_code if unit is not None else 0,
+            unit.error_code,
         )
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
@@ -238,12 +252,20 @@ class ZhongHongClimateEntity(ZhongHongUnitEntity, ClimateEntity, RestoreEntity):
         if hvac_mode is not None:
             on, raw_mode = _resolve_hvac_write(hvac_mode)
 
+        target_temp: float | None = None
+        if temp is not None:
+            target_temp = _try_float(temp)
+            if target_temp is None:
+                raise HomeAssistantError(f"Invalid target temperature: {temp!r}")
+        if hvac_mode is None and target_temp is None:
+            return
+
         await self._hub.async_write_unit(
             self._outdoor,
             self._indoor,
             on=on,
             mode=raw_mode,
-            target_temp=float(temp) if temp is not None else None,
+            target_temp=target_temp,
         )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:

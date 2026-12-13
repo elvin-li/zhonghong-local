@@ -16,9 +16,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ZhongHongConfigEntry) ->
     """Set up ZhongHong Local VRF from a config entry."""
     hub = ZhongHongHub(hass, entry)
     entry.runtime_data = hub
-
-    await hub.async_start()
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await hub.async_start()
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        entry.runtime_data = None
+        await hub.async_stop()
+        raise
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     return True
 
@@ -28,9 +32,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ZhongHongConfigEntry) -
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hub = getattr(entry, "runtime_data", None)
-        if hub is not None:
-            await hub.async_stop()
-        entry.runtime_data = None
+        try:
+            if hub is not None:
+                await hub.async_stop()
+        finally:
+            entry.runtime_data = None
     return unload_ok
 
 

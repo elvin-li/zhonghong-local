@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from homeassistant.components.climate import HVACMode
@@ -10,6 +12,14 @@ from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.restore_state import RestoredState
 
+from custom_components.zhonghong_local import (
+    async_setup_entry as zhl_setup_entry,
+)
+from custom_components.zhonghong_local import (
+    async_unload_entry as zhl_unload_entry,
+)
+from custom_components.zhonghong_local import climate as climate_mod
+from custom_components.zhonghong_local.climate import ZhongHongClimateEntity, _try_float
 from custom_components.zhonghong_local.const import (
     CONF_GATEWAY_ADDR,
     CONF_HOST,
@@ -206,3 +216,85 @@ async def test_climate_restore_entity_before_gateway_answers(hass) -> None:
         assert await hass.config_entries.async_unload(entry.entry_id)
     finally:
         await fake.stop()
+
+
+async def test_climate_guards_restore_fallbacks_and_component_cleanup(hass, monkeypatch) -> None:
+    entry = ConfigEntry(
+        domain=DOMAIN,
+        title="t",
+        entry_id="clim_guard",
+        data={CONF_HOST: "127.0.0.1", CONF_PORT: 0},
+    )
+    added: list[object] = []
+    await climate_mod.async_setup_entry(hass, entry, added.extend)
+    assert added == []
+
+    for bad_num in (None, True, float("nan"), "bad"):
+        assert _try_float(bad_num) is None
+
+    hub = ZhongHongHub(hass, entry)
+    write_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    async def _rec_hub_write(self: ZhongHongHub, *args: Any, **kwargs: Any) -> None:
+        write_calls.append((args, kwargs))
+
+    monkeypatch.setattr(ZhongHongHub, "async_write_unit", _rec_hub_write)
+    clim = ZhongHongClimateEntity(hub, 1, 9)
+    clim.hass = hass
+    writes = 0
+
+    def _rec_write() -> None:
+        nonlocal writes
+        writes += 1
+
+    clim.async_write_ha_state = _rec_write  # type: ignore[method-assign]
+
+    await clim.async_added_to_hass()
+    hass.data["_restored_states"] = {clim.entity_id or "x": RestoredState(state="unavailable")}
+    await clim.async_added_to_hass()
+    clim.entity_id = "climate.restore_bad"
+    hass.data["_restored_states"]["climate.restore_bad"] = RestoredState(
+        state="bogus",
+        attributes={ATTR_TEMPERATURE: True, "current_temperature": "bad", "fan_mode": 9},
+    )
+    await clim.async_added_to_hass()
+
+    assert clim.hvac_mode is None
+    assert clim._state_signature(None) == (False, None, None, None, None, 0)
+    clim._handle_hub_update()
+    clim._handle_hub_update()
+    assert writes == 1
+
+    unit, _ = hub._ensure_unit(1, 9)
+    unit.on = True
+    assert clim.hvac_mode == HVACMode.COOL
+    clim._restored_hvac_mode = HVACMode.HEAT
+    assert clim.hvac_mode == HVACMode.HEAT
+
+    await clim.async_set_hvac_mode(HVACMode.OFF)
+    assert write_calls == [((1, 9), {"on": False, "mode": None})]
+    with pytest.raises(HomeAssistantError):
+        await clim.async_set_hvac_mode(HVACMode.HEAT_COOL)
+    with pytest.raises(HomeAssistantError):
+        await clim.async_set_temperature(temperature="bad")
+    write_calls.clear()
+    await clim.async_set_temperature()
+    assert write_calls == []
+
+    # Cover __init__.py failure rollback & unload branches
+    monkeypatch.setattr(ZhongHongHub, "async_start", AsyncMock(side_effect=RuntimeError("boom")))
+    stop_spy = AsyncMock()
+    monkeypatch.setattr(ZhongHongHub, "async_stop", stop_spy)
+    hass.config_entries.add_entry(entry)
+    with pytest.raises(RuntimeError):
+        await zhl_setup_entry(hass, entry)
+    assert entry.runtime_data is None and stop_spy.await_count == 1
+    assert not entry._update_listeners
+
+    monkeypatch.setattr(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False))
+    entry.runtime_data = hub
+    assert await zhl_unload_entry(hass, entry) is False and entry.runtime_data is hub
+
+    entry.runtime_data = None
+    monkeypatch.setattr(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True))
+    assert await zhl_unload_entry(hass, entry) is True and entry.runtime_data is None

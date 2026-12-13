@@ -15,36 +15,50 @@ if TYPE_CHECKING:
 TO_REDACT = frozenset({CONF_HOST, "ip", "gateway_uid", "serial_number"})
 
 
+def _scrub_hosts(text: str, hosts: tuple[str, ...]) -> str:
+    for host in hosts:
+        if host and host in text:
+            text = text.replace(host, REDACTED)
+    return text
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ZhongHongConfigEntry
 ) -> dict[str, Any]:
     """Return redacted diagnostics for a ZhongHong Local VRF config entry."""
     hub = get_hub(entry)
 
-    title = entry.title
-    if (raw := entry.options.get(CONF_HOST) or entry.data.get(CONF_HOST)) and (
-        raw_host := str(raw).strip()
-    ) and raw_host in title:
-        title = title.replace(raw_host, REDACTED)
+    host_candidates = tuple(
+        dict.fromkeys(
+            h
+            for raw in (
+                entry.options.get(CONF_HOST),
+                entry.data.get(CONF_HOST),
+                hub.cfg.host if hub is not None else None,
+            )
+            if raw and (h := str(raw).strip())
+        )
+    )
+    title = _scrub_hosts(entry.title, host_candidates)
 
-    sensitive: dict[str, Any] = {
+    out: dict[str, Any] = {
         "entry": {
             "entry_id": entry.entry_id,
             "title": title,
-            "data": entry.data,
-            "options": entry.options,
+            "data": async_redact_data(entry.data, TO_REDACT),
+            "options": async_redact_data(entry.options, TO_REDACT),
         },
     }
 
     if hub is None:
-        return async_redact_data(sensitive, TO_REDACT)
+        return out
 
     cfg = hub.cfg
     client = hub.client
     rtt = hub.rtt_ms
     ewma = hub.rtt_ewma_ms
-    sensitive["gateway"] = {
-        "host": cfg.host,
+    out["gateway"] = {
+        "host": REDACTED,
         "transport": cfg.transport,
         "effective_port": cfg.effective_port,
         "configured_gateway_addr": cfg.gateway_addr,
@@ -52,11 +66,9 @@ async def async_get_config_entry_diagnostics(
         "connected": client.connected,
         "rtt_ms": round(rtt, 3) if rtt is not None else None,
         "rtt_ewma_ms": round(ewma, 3) if ewma is not None else None,
-        "last_error": hub.last_error,
+        "last_error": _scrub_hosts(hub.last_error, host_candidates),
     }
-    sensitive["protocol_stats"] = client.stats()
-
-    out: dict[str, Any] = async_redact_data(sensitive, TO_REDACT)
+    out["protocol_stats"] = async_redact_data(client.stats(), TO_REDACT)
     units_out: list[dict[str, Any]] = []
     for addr, unit in sorted(hub.units.items()):
         name = hub.unit_display_name(*addr)

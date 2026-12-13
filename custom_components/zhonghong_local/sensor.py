@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 _RTT_DEBOUNCE_S = 1.0
 _RTT_JUMP_MS = 0.5
 _RTT_HEARTBEAT_S = 60.0
+_EMPTY_FAULT_SIG: tuple[bool, int | None, str | None] = (False, None, None)
 
 
 async def async_setup_entry(
@@ -59,18 +60,24 @@ class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
     def __init__(self, hub: ZhongHongHub, outdoor: int, indoor: int) -> None:
         super().__init__(hub, outdoor, indoor, unique_suffix="_fault")
         unit = self._unit
+        self._unit_addr = unit.addr_str if unit is not None else f"{outdoor}-{indoor}"
         self._ok_attrs: Mapping[str, Any] = MappingProxyType(
             {
                 "fault_code": 0,
                 "fault_hex": "0x00",
                 "has_fault": False,
-                "unit_address": unit.addr_str if unit is not None else f"{outdoor}-{indoor}",
+                "unit_address": self._unit_addr,
             }
         )
 
     @property
     def icon(self) -> str:
-        return "mdi:alert-circle" if self.native_value else "mdi:check-circle-outline"
+        unit = self._unit
+        return (
+            "mdi:alert-circle"
+            if (unit is not None and unit.has_status and unit.error_code)
+            else "mdi:check-circle-outline"
+        )
 
     @property
     def native_value(self) -> int | None:
@@ -90,17 +97,19 @@ class ZhongHongFaultSensor(ZhongHongUnitEntity, SensorEntity):
             "fault_code": code,
             "fault_hex": f"0x{code:02X}",
             "has_fault": code != 0,
-            "unit_address": self._ok_attrs["unit_address"],
+            "unit_address": self._unit_addr,
         }
         if fault_text:
             attrs["manufacturer_fault_code"] = fault_text
         return attrs
 
     def _state_signature(self, unit: UnitState | None) -> tuple[bool, int | None, str | None]:
+        if unit is None:
+            return _EMPTY_FAULT_SIG
         return (
-            unit is not None and unit.online,
-            unit.error_code if unit is not None and unit.has_status else None,
-            unit.fault_text if unit is not None else None,
+            unit.online,
+            unit.error_code if unit.has_status else None,
+            unit.fault_text,
         )
 
 
@@ -167,11 +176,12 @@ class ZhongHongGatewayRttSensor(SensorEntity):
         client = hub.client
         now = hub._clock()
         raw_rtt = hub.rtt_ms
-        connected = client.connected
+        connected = hub.connected
         gw = client.active_gateway
         sessions = client.sessions
         last_ts = self._last_written_ts
-        recent = last_ts is not None and (now - last_ts) < _RTT_DEBOUNCE_S
+        elapsed = 0.0 if last_ts is None else (now - last_ts)
+        recent = last_ts is not None and elapsed < _RTT_DEBOUNCE_S
 
         meta_changed = (
             self._last_written_connected != connected
@@ -190,7 +200,7 @@ class ZhongHongGatewayRttSensor(SensorEntity):
             and self._last_written_rtt is not None
             and abs(cur - self._last_written_rtt) >= _RTT_JUMP_MS
         )
-        if not (meta_changed or rtt_jump or (now - last_ts) >= _RTT_HEARTBEAT_S):
+        if not (meta_changed or rtt_jump or elapsed >= _RTT_HEARTBEAT_S):
             return
 
         self._last_written_rtt = cur

@@ -2,6 +2,16 @@
 
 All notable changes to **ZhongHong Local VRF** (`zhonghong_local`) are documented in this file.
 
+## [0.1.11] - 2026-12-13
+
+### Fixed
+- **Protocol & Framing Resilience**: Consume 5-byte `count=0` empty status replies cleanly without counting dropped bytes, restore 1-byte resync on corrupted reflected `FN_STATUS count=0xFF` frames, prioritize valid frames in `_is_heartbeat_head`, drain trailing heartbeat bytes in `decode_datagram` while preserving 16-byte hardware UID priority, and format invalid control functions safely in `command()`.
+- **Transport, Hub Concurrency & Edge Guards**: Bracket IPv6 hosts in `GatewayConfig.gateway_key`, bind stale-transport tokens and unexpected-close handling on `_UdpProtocol`, isolate callback exceptions in `_close_acks_and_notify()`, close TCP writers immediately on `drain()` failure, roll back partial `async_setup_entry`/`async_start` startup and cancel orphaned readback tasks, isolate `_rejected_bus_addrs` offline records with deferred fault queries, match rollback tokens on partial multi-command failures, enforce `math.isfinite` in climate parsing, keep RTT availability synced with `hub.connected`, redact hostnames across diagnostic `title` and `last_error`, tolerate `None`/tuple keys in ConfigFlow/naming helpers, write release zips atomically via `.zip.tmp`, and ignore fenced code blocks in `scripts/changelog_section.py`.
+
+### Changed
+- **Hot-Path Throughput & Package Compaction**: Switch `Frame.statuses`/`presence`/`addresses` to precompiled `Struct.iter_unpack`, use single-`bytearray` builds, reuse single-frame `bytes` slices without copying in `FrameReader.feed()`, verify 7-byte control datagram checksums in closed form, inline `UnitState.pending` checks and hoist hot-loop bindings in `ZhongHongHub._on_frame`, cache default schema and empty fault signatures, preserve live entity properties, and add AST-verified whitespace compaction + 0-space continuation lines in `scripts/build_release_zip.py` (`-8.2%` entity render latency, `-3.1%` dynamic UDP latency, `-2.5%` stream decode latency).
+- **Documentation & Test Suite Hardening (`93` tests, `98%` branch+statement coverage)**: Add bilingual B17 embedded Linux (`Apache/2.4.x`, `119.xx` firmware) troubleshooting guidance to `docs/INSTALL.md` and `docs/FAQ.md`; add `tests/test_chaos_and_invariance.py` (phantom flood bounds, concurrent write rollback convergence, 15-cycle reload task/memory invariance), full-integration `strip_python` AST equivalence tests, and Markdown relative link/anchor hygiene validation.
+
 ## [0.1.10] - 2026-12-09
 
 ### Changed

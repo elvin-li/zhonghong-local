@@ -1,6 +1,8 @@
 """Unit tests for ZhongHong V2.37 / B17 wire protocol framing, checksums, and naming helpers."""
 from __future__ import annotations
 
+from enum import IntEnum
+
 import pytest
 
 from custom_components.zhonghong_local.const import (
@@ -353,3 +355,120 @@ def test_cursor_scanner_banner_and_memoryview_datagrams() -> None:
     assert len(frames_mv) == 1 and uid_mv is None and drop_mv == 0
     frames_ba, uid_ba, drop_ba = P.decode_datagram(bytearray(_SAMPLE_UID), 0, expect_uid=True)
     assert frames_ba == [] and uid_ba == _SAMPLE_UID.hex().upper() and drop_ba == 0
+
+
+def test_builder_slow_paths_and_empty_payload() -> None:
+    class _ByteEnum(IntEnum):
+        GW = 1
+        FN = P.FN_POWER
+        IND = 2
+
+    assert P.build(1, P.FN_STATUS, P.ST_ALL, 0) == b"\x01\x50\xff\x00\x50"
+    with pytest.raises(P.ZhongHongProtocolError):
+        P.build(1, P.FN_STATUS, P.ST_ALL, 256)
+    with pytest.raises(P.ZhongHongProtocolError):
+        P.query_all(256)
+    with pytest.raises(P.ZhongHongProtocolError):
+        P.command(1, P.FN_POWER, 1, 1, 256)
+
+    assert P.command(_ByteEnum.GW, _ByteEnum.FN, 1, 1, _ByteEnum.IND) == P.command(
+        1, P.FN_POWER, 1, 1, 2
+    )
+    assert P.query_all(_ByteEnum.GW) == P.query_all(1)
+    status = P.FrameReader(1).feed(status_frame(1, P.ST_ALL, [FakeUnit(1, 1)]))[0]
+    assert status.faults() == []
+
+
+def test_heartbeat_head_and_scan_edge_cases() -> None:
+    r = P.FrameReader(None)
+    assert r.feed(b"\x12\x34\x00\x02") == [] and r.pending == 4
+
+    r2 = P.FrameReader(None)
+    assert r2.feed(P.HEARTBEAT_BYTES + b"\x00\x50\x02\x00\x52") == []
+    assert r2.heartbeats == 1 and r2.pending == 0
+
+    r3 = P.FrameReader(None)
+    assert r3.feed(b"\x12\x34\x00\x50\x02\x01\x00") == [] and r3.pending == 7
+
+    r4 = P.FrameReader(None)
+    assert r4.feed(P.HEARTBEAT_BYTES + P.query_all(0)) == []
+    assert r4.heartbeats == 1 and r4.pending == 0
+
+    r5 = P.FrameReader(None)
+    assert r5.feed(b"\x12\x34\x00\x31\x01\xff\x01\x01\x00" + b"\x00" * 95) == []
+    assert r5.heartbeats == 1 and r5.dropped >= 7
+
+    r6 = P.FrameReader(None)
+    out = r6.feed(P.HEARTBEAT_BYTES + status_frame(0, P.ST_ONE, [FakeUnit(1, 1)]))
+    assert len(out) == 1 and r6.heartbeats == 1 and r6.pending == 0
+
+    for bad in (b"\x12\x34\x00\x50\x99\x01\x00\x00\x00", b"\x12\x34\x00\x02\x00\x01\x00\x00\x00"):
+        rb = P.FrameReader(None)
+        assert rb.feed(bad + b"\x00" * 160) == [] and rb.heartbeats == 1 and rb.dropped >= 7
+
+    assert P.FrameReader(None).feed(b"\x12\x34\x01\x31\x01\x02\x01\x01\x00") == []
+    assert P.FrameReader(None).feed(b"\x12\x34\x01\xff\xff") == []
+    rhb = P.FrameReader(None)
+    assert rhb.feed(b"\x12\x34\x01\xff\x00") == [] and rhb.heartbeats == 1 and rhb.pending == 3
+    assert P.FrameReader(None).feed(b"\x12\x34\x01\x01\x01") == []
+
+    re_ok = P.FrameReader(1)
+    assert re_ok.feed(bytes((1, P.FN_STATUS, P.ST_BUS, 0, (1 + P.FN_STATUS + P.ST_BUS) & 0xFF))) == []
+    assert re_ok.dropped == 0 and re_ok.pending == 0
+
+    for raw_bad in (
+        b"\x01\x50\x02\x00\x00",
+        b"\x01\x50\xff\xff\xff\xff\x00",
+        b"\x01\x31\x01\xff\x00\x00\x00",
+        b"\x01\x31\x01\xff\xff\x00\x00",
+        b"\x01\x31\x01\xff\xff\xff\x00",
+    ):
+        rbad = P.FrameReader(1)
+        assert rbad.feed(raw_bad) == [] and rbad.dropped > 0
+
+    rshort = P.FrameReader(1)
+    assert rshort.feed(b"\x01\x31\x01\x02\x01\x01") == [] and rshort.pending == 6
+
+    rbcast = P.FrameReader(1)
+    bcast_out = rbcast.feed(P.build(1, P.FN_POWER, 1, 2, b"\xff\xff"))
+    assert len(bcast_out) == 1 and bcast_out[0].addresses() == []
+
+
+def test_datagram_fast_paths_and_naming_edges() -> None:
+    assert P.is_empty_status_frame(b"\x01\x02\x03\x04\x05") is None
+    assert P.decode_datagram(P.HEARTBEAT_BYTES) == ([], None, 0)
+    empty_bus = bytes((1, P.FN_STATUS, P.ST_BUS, 0, (1 + P.FN_STATUS + P.ST_BUS) & 0xFF))
+    assert P.decode_datagram(empty_bus, 1) == ([], None, 0)
+
+    bad_status = bytearray(status_frame(1, P.ST_ONE, [FakeUnit(1, 1)]))
+    bad_status[-1] ^= 0xFF
+    assert P.decode_datagram(bytes(bad_status), 1) == ([], None, len(bad_status))
+
+    bcast_ctl = P.build(1, P.FN_POWER, 1, 0xFF, b"\xff\xff")
+    f_bcast, uid_b, drop_b = P.decode_datagram(bcast_ctl, 1)
+    assert len(f_bcast) == 1 and uid_b is None and drop_b == 0 and f_bcast[0].addresses() == []
+
+    multi_ctl = P.build(1, P.FN_POWER, 1, 2, b"\x01\x01\x01\x02")
+    f_multi, uid_m, drop_m = P.decode_datagram(multi_ctl, 1)
+    assert len(f_multi) == 1 and uid_m is None and drop_m == 0
+    assert f_multi[0].addresses() == [(1, 1), (1, 2)]
+
+    trail_hb = status_frame(1, P.ST_ONE, [FakeUnit(1, 1)]) + P.HEARTBEAT_BYTES
+    f_thb, uid_t, drop_t = P.decode_datagram(trail_hb, None)
+    assert len(f_thb) == 1 and uid_t is None and drop_t == 0
+
+    for text, expected in (
+        ("   ", None),
+        ("Mac", "Mac"),
+        ("Room 101", "Room 101"),
+        ("AC", None),
+        ("123空调", None),
+        ("Living 1-1 AC", None),
+        ("Living 1-2 Room", None),
+    ):
+        assert infer_suggested_area(text) == expected
+
+    assert parse_unit_names({(1, 5): "客厅", "1-6": "   "}) == {(1, 5): "客厅"}
+    for bad_map in ({"bad": "客厅"}, {(True, 1): "客厅"}, {"256-1": "客厅"}, {(1, 256): "客厅"}):
+        with pytest.raises(ValueError):
+            parse_unit_names(bad_map)

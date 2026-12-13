@@ -13,6 +13,7 @@
 | 网关类型 | 是否支持 | 协议与端口 | 正确接入方式 |
 | --- | --- | --- | --- |
 | **带网口的 B17 / `Keil-EWEB` 本地固件网关** | **支持（原生）** | `UDP 43708`（或 `TCP 9999`） | 使用本集成（推荐选 `UDP 43708`） |
+| **部分 B17 嵌入式 Linux / `Apache/2.4.x` 米家有线网口网关**（如 `119.xx` 固件） | **视 Web 控制台端口/协议配置而定** | 自定义 TCP/UDP 端口或小米 `UDP 54321` | 若 Web 控制台可开启或自定义 V2.37 端口可试用本集成；若仅开放小米 `miio` 请改用 **[UniHome](https://github.com/elvin-li/unihome)** |
 | **`HAIF-Hi32` RS-485 网口网关**（含挂接的大金/东芝/日立/三菱/格力/美的/海信多联机与水机风盘） | **支持（原生）** | `TCP 9999` / `UDP 43708` 双栈 | 使用本集成（支持单帧错峰与自动回退） |
 | **中弘 B19 米家 Wi-Fi / BLE Mesh 版**（如 `qdhkl.gateway.b19`、`b19m`、`b19p`、`b19s`，固件形如 `2.2.9_0001`） | **不支持** | 小米 MIoT / miio (`UDP 54321`) | 请改用 **[UniHome](https://github.com/elvin-li/unihome)** 或 Xiaomi Home |
 | **仅开放网页 HTTP `:80` 或纯裸 Modbus `:502`（无中弘网口网关）** | **不支持** | HTTP / Modbus | 不在二进制 V2.37 协议支持范围内 |
@@ -87,6 +88,7 @@
 
 1. **Verify Hardware Compatibility**:
    - **Supported**: ZhongHong IP gateways supporting the V2.37 binary protocol (`UDP 43708` / `TCP 9999`), including **B17 / `Keil-EWEB`** local firmware, **`HAIF-Hi32`** RS-485 gateways, and commercial VRF / FCU systems wired behind them.
+   - **Check Web Console (B17 Embedded Linux / `Apache/2.4.x`, `119.xx` firmware)**: Mijia + RJ45 Ethernet B17 variants running embedded Linux (`Apache/2.4.x`) often close or remap default `TCP 9999` / `UDP 43708` (`Connection refused`). Check the gateway Web console for custom TCP/UDP port or native-protocol switches, and check whether only `UDP 54321` (`miio`) is active (in which case use **[UniHome](https://github.com/elvin-li/unihome)** or Xiaomi Home).
    - **Unsupported**: Mijia Wi-Fi / BLE Mesh **B19** gateways (`qdhkl.gateway.b19*`, firmware `2.2.9_0001`, which use Xiaomi `UDP 54321` — use **[UniHome](https://github.com/elvin-li/unihome)** or Xiaomi Home instead) and HTTP `:80` / raw Modbus `:502` variants.
 2. **Prepare the Network**: Reserve a static DHCP IP (e.g. `10.0.0.9`), allow `UDP 43708` and `TCP 9999` across VLANs if applicable, and remove any built-in YAML `zhong_hong` entry holding the single TCP `:9999` socket.
 3. **Install (Requires Home Assistant `2026.9.0+`)**:

@@ -41,6 +41,7 @@ _PAST_ZH = (
     "原" + "有",
     "旧" + "版",
     "旧" + "式",
+    "上" + "次",
 )
 _PAST_EN_RE = re.compile(
     r"\b(?:" + "|".join(("prev" + "iously", "form" + "erly", "used " + "to")) + r")\b",
@@ -157,3 +158,47 @@ def test_no_past_tense_in_comments_and_docs() -> None:
                 offenders.append((rel, m.group(0)))
 
     assert offenders == [], f"Past-tense phrasing in comments/docs: {offenders}"
+
+
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
+
+
+def _github_heading_anchors(text: str) -> set[str]:
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    for raw_title in _MD_HEADING_RE.findall(text):
+        cleaned = re.sub(r"[`*_~]", "", raw_title).strip().lower()
+        slug = re.sub(r"[^\w\s-]", "", cleaned)
+        slug = re.sub(r"\s", "-", slug)
+        if not slug:
+            continue
+        idx = counts.get(slug, 0)
+        counts[slug] = idx + 1
+        anchors.add(slug if idx == 0 else f"{slug}-{idx}")
+    return anchors
+
+
+def test_markdown_relative_links_and_anchors_valid() -> None:
+    md_files = [ROOT / "README.md", ROOT / "info.md", *sorted((ROOT / "docs").glob("*.md"))]
+    anchor_cache = {p.resolve(): _github_heading_anchors(p.read_text(encoding="utf-8")) for p in md_files}
+    broken: list[tuple[str, str]] = []
+    for src in md_files:
+        rel_src = src.relative_to(ROOT).as_posix()
+        text = src.read_text(encoding="utf-8")
+        for target in _MD_LINK_RE.findall(text):
+            link = target.strip().split()[0]
+            if link.startswith(("http://", "https://", "mailto:")):
+                continue
+            path_part, _, frag = link.partition("#")
+            dest = src if not path_part else (src.parent / path_part).resolve()
+            if not dest.exists():
+                broken.append((rel_src, target))
+                continue
+            if frag and dest.suffix.lower() == ".md":
+                anchors = anchor_cache.setdefault(
+                    dest, _github_heading_anchors(dest.read_text(encoding="utf-8"))
+                )
+                if frag.lower() not in anchors:
+                    broken.append((rel_src, target))
+    assert broken == [], f"Broken Markdown links/anchors: {broken}"
