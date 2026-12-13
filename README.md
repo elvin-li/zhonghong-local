@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="#简体中文">简体中文</a> &nbsp;|&nbsp; <a href="#english">English</a>
+  <a href="#简体中文">简体中文</a> &nbsp;|&nbsp; <a href="#english">English</a> &nbsp;|&nbsp; <a href="docs/INSTALL.md">安装手册</a> &nbsp;|&nbsp; <a href="docs/TUTORIAL.md">配置教程</a> &nbsp;|&nbsp; <a href="docs/FAQ.md">常见问题 FAQ</a> &nbsp;|&nbsp; <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
@@ -32,7 +32,18 @@
 > [!IMPORTANT]
 > **适用与不适用型号说明**
 > - **适用型号**：具备网口并开放中弘原生 V2.37 本地二进制协议（UDP `43708` / TCP `9999`）的网关，包括 **B17 / `Keil-EWEB`** 本地版固件、**`HAIF-Hi32`** RS-485 网口网关，以及前端挂接中弘网口网关的商用多联机与水机末端。
-> - **不适用型号**：**中弘 B19 米家 Wi-Fi / 蓝牙 Mesh 版**（如 `qdhkl.gateway.b19`、`b19m`、`b19p`、`b19s` 等，固件形如 `2.2.9_0001`）。这类网关采用小米 MIoT / miio（UDP `54321`）或 BLE Mesh 协议，未开放 `43708` / `9999` 端口（`ping` 通仅代表 ICMP 可达），请直接使用 **UniHome** 或 Xiaomi Home 等米家集成；另不含仅开放网页 HTTP `:80` 或纯裸 Modbus `:502`（无中弘网口网关）的型号。
+> - **不适用型号**：**中弘 B19 米家 Wi-Fi / 蓝牙 Mesh 版**（如 `qdhkl.gateway.b19`、`b19m`、`b19p`、`b19s` 等，固件形如 `2.2.9_0001`）。这类网关采用小米 MIoT / miio（UDP `54321`）或 BLE Mesh 协议，未开放 `43708` / `9999` 端口（`ping` 通仅代表 ICMP 可达），请直接使用 **[UniHome](https://github.com/elvin-li/unihome)** 或 Xiaomi Home 等米家集成；另不含仅开放网页 HTTP `:80` 或纯裸 Modbus `:502`（无中弘网口网关）的型号。
+
+### 关联项目与生态选型
+
+| 项目 | 定位与职责 | 选型建议 |
+| --- | --- | --- |
+| **[ZhongHong Local VRF](https://github.com/elvin-li/zhonghong-local)**（当前项目） | 中弘中央空调 VRF `<1 ms` 零依赖专项 HA 集成 | **只想超轻量单接中弘空调**（发布包 `<80 KB`、零三方依赖）时选用 |
+| **[UniHome](https://github.com/elvin-li/unihome)** | 全屋多生态本地统一 HA 集成（15+ 品牌 / WebRTC / BLE Mesh / 能源 / AI） | **全屋主入口**：已内置同源中弘直连引擎与 B19 小米链路支持，需要统一管理全屋设备时选它即可 |
+| **[ESPHome Xiaomi Mesh](https://github.com/elvin-li/esphome-xiaomi-mesh)** | ESP32 代理免网关接入小米 BLE Mesh 1.0/2.0 与被动蓝牙 | 用于免网关接入小米生态开关/温湿度/人在传感器，可与中弘空调联动 |
+| **[ESPHome Daikin BRY88AB151K](https://github.com/elvin-li/esphome-daikin-bry88ab151k)** | 大金空气检测仪免拆机无线直刷 ESPHome 预编译固件 | 为各房间提供 CO₂ / PM2.5 / 温湿度传感，方便联动中弘中央空调新风控温 |
+| **[XiaomiHub](https://github.com/elvin-li/xiaomihub)** | 小米中枢备网关、容灾接管与纯本地蓝牙 / Mesh 2.0 网关 | 搭配小米主中枢容灾或极客版使用 |
+| **[BE6500 Panel](https://github.com/elvin-li/be6500-panel)** | 小米 BE6500 / BE6500Pro OpenWrt `:7777` 统一面板 | 路由器端管理 ShellCrash 与小米中枢 `runc` 拆包省内存 |
 
 ### 方案对比与核心优势
 
@@ -47,7 +58,7 @@
 | **单连接占满 / 抢线** | **无（无状态数据报）** | 自动重连与心跳隔离 | 单连接易僵死 | Web 栈易锁死 |
 | **配置与发现** | **全 UI 向导 + 自动识别 `0`/`1`/`2` + 自动分区** | **全 UI 向导 + 自动识别 `1`/`0`/`2` + 自动分区** | 仅静态 YAML | 外部脚本配置 |
 | **多属性写入保护** | **`100 ms` 队列限速 + 7 字节回显校验** | **`100 ms` 队列限速 + 7 字节回显校验** | 无 | 无 |
-| **风速与故障诊断** | **完整 7 档中文风速 + `0x50/0x04` 故障码** | **完整 7 档中文风速 + `0x50/0x04` 故障码** | 仅基础档位 | 视脚本而定 |
+| **风速与故障诊断** | **完整多档中文风速 + `0x50/0x04` 故障码** | **完整多档中文风速 + `0x50/0x04` 故障码** | 仅基础档位 | 视脚本而定 |
 
 ### 核心特性
 
@@ -57,14 +68,16 @@
   - 默认生成规范的 `AC X-Y` 名称（`climate.ac_x_y`），启动时自动将默认 `kong_diao_*` 实体 ID 规范化为 `ac_*`；支持可选配置 `1-1=餐厅空调` 自动匹配设备 `suggested_area`（`餐厅空调` -> `餐厅`）。
 - **完整 `ClimateEntity` + `RestoreEntity` 控制**：
   - 支持 `关闭 (off)`、`制冷 (cool)`、`制热 (heat)`、`除湿 (dry)`、`送风 (fan_only)`、`自动 (auto)`、`16–32 °C`（步进 `1 °C`）控温、带 `int8` 符号位与传感器异常过滤的实时室温。
-  - 完整 **7 档风速**：`自动 (auto)`、`微风 (breeze)`、`低速 (low)`、`中低速 (medium_low)`、`中速 (medium)`、`中高速 (medium_high)`、`高速 (high)`。
+  - 完整多档风速：`自动 (auto)`、`微风 (breeze)`、`柔风 (diffuse)`、`低速 (low)`、`中低速 (medium_low)`、`中速 (medium)`、`中高速 (medium_high)`、`高速 (high)`。
   - 乐观 UI 更新 + `100 ms` 队列防冲突 + 跨网关地址无关的 5 字节关键字段回显校验；TCP 模式提供不受心跳干扰的 `3 s` 独立全量同步与控制后 `+0.7 s / +2.2 s` 主动回读；HA 重启即刻载入持久化状态并在首帧到达后同步为实时值。
 - **丰富诊断与隐私脱敏**：
   - 每台内机配备独立 **故障码传感器**（支持 V2.37 `0x50/0x04` 厂家 ASCII 故障码属性 `manufacturer_fault_code`）。
   - 网关 **RTT 延迟（ms）诊断传感器**（含 EWMA 平滑均值、收包与会话统计）。
   - 支持 Home Assistant **下载诊断信息 (`diagnostics`)**，自动对网关 IP 与序列号脱敏（`**REDACTED**`）。
 
-### 安装步骤
+### 安装与配置速览
+
+> 完整型号核对、网络放行、自动化示例与多网关设置请参阅 **[详细安装手册 docs/INSTALL.md](docs/INSTALL.md)** 与 **[配置教程 docs/TUTORIAL.md](docs/TUTORIAL.md)**。
 
 #### 方式一：HACS / Home Assistant 内置 Marketplace（推荐）
 
@@ -78,7 +91,7 @@
 2. 解压至 HA 配置目录 `custom_components/zhonghong_local/`（确保存在 `manifest.json`）。
 3. 重启 Home Assistant。
 
-### 图形化配置指南
+#### 图形化配置参数
 
 进入 **设置 (Settings) -> 设备与服务 (Devices & Services) -> 添加集成 (Add Integration)**，搜索 **`ZhongHong Local VRF`** 或 **`中弘中央空调本地直连`**：
 
@@ -102,10 +115,33 @@
 - **厂家故障码（V2.37 OEM）**：`GW 50 04 FF FF FF CS` -> 返回 `count` 组 10 字节记录（含 8 字节 ASCII 故障字符串）。
 - **控制指令**：`0x31` 开关、`0x32` 目标温度 (`16–32`)、`0x33` 模式、`0x34` 风速、`0x35` 摆风；网关原样回显 7 字节确认帧。
 
-### 常见问题排查
+### 高频问答精选（FAQ）
 
-- **无法连接 (`cannot_connect`)**：确认 HA 与网关同网段（跨 VLAN 放行 `UDP 43708` / `TCP 9999`）；若正运行内置 YAML 版 `zhong_hong` 占用唯一 TCP `9999` 连接，请先停用该配置并重载；确认网关非 B19 米家 Wi-Fi/Mesh 版或纯 HTTP `:80` / Modbus `:502` 型号。
-- **部分内机显示 `unavailable`**：总线在线表（`0x50/0x02`）汇报该内机当前离线或断电（`0x02`），恢复通电通信后自动上线。
+> 完整 10 项中英双语问答与排查清单请见 **[常见问题解答 docs/FAQ.md](docs/FAQ.md)**。
+
+<details>
+<summary><strong>1. 我的 B19 中弘网关（<code>qdhkl.gateway.b19</code>，固件 <code>2.2.9_0001</code>）能 ping 通却连不上？</strong></summary>
+
+`qdhkl.gateway.b19` / `b19m` / `b19p` / `b19s` 属于米家 Wi-Fi/BLE Mesh 版，走小米 `UDP 54321` miio 加密协议，并未开放中弘本地 `43708` / `9999` 端口。请直接安装 **[UniHome](https://github.com/elvin-li/unihome)** 或 Xiaomi Home 接入。
+</details>
+
+<details>
+<summary><strong>2. 提示 <code>cannot_connect</code>（无法连接）如何快速排查？</strong></summary>
+
+① 确认网关非 B19 或纯 HTTP `:80`/Modbus `:502`；② 检查 HA 与网关是否同网段及跨 VLAN 是否放行 `UDP 43708` / `TCP 9999`；③ 若同时在 `configuration.yaml` 启用了内置 `zhong_hong`（占用唯一 `TCP 9999` 连接），请先停用并重启 HA；④ `port` 与 `gateway_addr` 保持 `0` 自动识别。
+</details>
+
+<details>
+<summary><strong>3. 部分室内机显示 <code>unavailable</code> 或担心后台扫盘出现幽灵空调？</strong></summary>
+
+集成以权威的 `0x50/0x02`（`ST_BUS`）总线在线表为唯一创建依据，不会产生幽灵空调；当某台室内机在 RS-485 总线上断电或汇报离线（`0x02`）时显示 `unavailable`，恢复供电通信后自动上线。
+</details>
+
+<details>
+<summary><strong>4. 已经装了 UniHome 还需要装本集成吗？</strong></summary>
+
+不需要重复装。UniHome 已原生内置同源中弘 VRF 引擎；仅当你不需要 UniHome、想极简单独接入中弘空调时安装本集成。
+</details>
 
 ---
 
@@ -116,7 +152,7 @@
 > [!IMPORTANT]
 > **Compatibility Notice**
 > - **Supported**: IP-enabled ZhongHong gateways speaking the native V2.37 local binary protocol (**UDP `43708`** / **TCP `9999`**), including **B17 / `Keil-EWEB`** local firmware, **`HAIF-Hi32`** RS-485 Ethernet gateways, and commercial VRF / chiller FCU controllers wired behind a ZhongHong IP gateway.
-> - **Unsupported**: Mijia Wi-Fi / BLE Mesh **B19** gateways (`qdhkl.gateway.b19`, `b19m`, `b19p`, `b19s`, firmware e.g. `2.2.9_0001`). Those devices use Xiaomi MIoT / miio (UDP `54321`) or BLE Mesh rather than ZhongHong UDP `43708` / TCP `9999` (ICMP `ping` replies do not mean those ports are open) — use **UniHome** or **Xiaomi Home** instead. OEM variants exposing only HTTP `:80` CGI or raw Modbus `:502` (without a ZhongHong IP gateway) are also excluded.
+> - **Unsupported**: Mijia Wi-Fi / BLE Mesh **B19** gateways (`qdhkl.gateway.b19`, `b19m`, `b19p`, `b19s`, firmware e.g. `2.2.9_0001`). Those devices use Xiaomi MIoT / miio (UDP `54321`) or BLE Mesh rather than ZhongHong UDP `43708` / TCP `9999` (ICMP `ping` replies do not mean those ports are open) — use **[UniHome](https://github.com/elvin-li/unihome)** or **Xiaomi Home** instead. OEM variants exposing only HTTP `:80` CGI or raw Modbus `:502` (without a ZhongHong IP gateway) are also excluded.
 
 ### Why `zhonghong-local`?
 
@@ -131,7 +167,7 @@
 | **Single-TCP Slot Contention** | **None (stateless datagrams)** | Managed persistent socket | Frequent disconnects | Web server lockups |
 | **Setup & Auto-Discovery** | **UI ConfigFlow + Auto `gw` (`0`/`1`/`2`) + Areas** | **UI ConfigFlow + Auto `gw` (`1`/`0`/`2`) + Areas** | Static YAML only | External config |
 | **RS-485 Bus Write Protection** | **`100 ms` pacing + 7-byte echo verification** | **`100 ms` pacing + 7-byte echo verification** | None | None |
-| **Fan Speeds & OEM Faults** | **All 7 native speeds + `0x50/0x04` ASCII faults** | **All 7 native speeds + `0x50/0x04` ASCII faults** | Basic speeds only | Script-dependent |
+| **Fan Speeds & OEM Faults** | **Full fan modes + `0x50/0x04` ASCII faults** | **Full fan modes + `0x50/0x04` ASCII faults** | Basic speeds only | Script-dependent |
 
 ### Key Features
 
@@ -141,30 +177,15 @@
   - Generates clean default unit names (`AC X-Y` -> `climate.ac_x_y`) with automatic startup normalization of default `kong_diao_*` entity IDs, plus optional `1-1=Dining Room AC` mappings with automatic `suggested_area` room inference.
 - **Full `ClimateEntity` + `RestoreEntity`**:
   - Supports `OFF`, `COOL`, `HEAT`, `DRY`, `FAN_ONLY`, `AUTO`, `16–32 °C` (`1 °C` step) setpoints, and signed `int8` room temperature readings with sensor-fault sentinel filtering.
-  - All **7 fan speeds**: `auto`, `breeze`, `low`, `medium_low`, `medium`, `medium_high`, `high`.
-  - Optimistic UI state backed by `100 ms` command pacing, gateway-agnostic 5-byte command echo confirmation, independent `3 s` TCP full-bus sync (unaffected by `0x12 0x34` heartbeats), and `+0.7 s / +2.2 s` post-command readback; restores persisted state immediately across Home Assistant restarts.
-- **Diagnostics & Privacy Redaction**:
-  - Per-unit **Fault Code Sensor** with V2.37 `0x50/0x04` `manufacturer_fault_code` attribute.
-  - Gateway **RTT Diagnostic Sensor** (`ms`, EWMA latency, frame & session counters).
-  - Home Assistant **Diagnostics** download with automatic redaction (`**REDACTED**`) of IP addresses and hardware serials.
+  - Supports native fan modes (`auto`, `breeze`, `diffuse`, `low`, `medium_low`, `medium`, `medium_high`, `high`), optimistic UI backed by `100 ms` command pacing, 5-byte command echo confirmation, independent `3 s` TCP full-bus sync, and `+0.7 s / +2.2 s` post-command readback.
+- **Diagnostics & Privacy Redaction**: Per-unit **Fault Code Sensor** (`manufacturer_fault_code` from V2.37 `0x50/0x04`), gateway **RTT Diagnostic Sensor** (`ms`), and HA **Diagnostics** download with automatic redaction (`**REDACTED**`).
 
-### Installation
+### Installation & Configuration
 
-#### Option 1: HACS / Home Assistant Marketplace (Recommended)
+> Detailed guide: **[docs/INSTALL.md](docs/INSTALL.md)** · Step-by-step tutorials: **[docs/TUTORIAL.md](docs/TUTORIAL.md)** · Complete FAQ: **[docs/FAQ.md](docs/FAQ.md)**
 
-1. Click **Open in HACS / Marketplace** at the top of this page, or add `https://github.com/elvin-li/zhonghong-local` as a **Custom Repository** (Category: **Integration**).
-2. Download **ZhongHong Local VRF** (fetches self-contained `zhonghong_local.zip` with zero `pip` dependencies).
-3. Restart Home Assistant (**requires `2026.9.0` or newer**).
-
-#### Option 2: Manual Installation
-
-1. Download `zhonghong_local.zip` from [GitHub Releases](https://github.com/elvin-li/zhonghong-local/releases).
-2. Extract into `custom_components/zhonghong_local/` inside your Home Assistant config directory (`manifest.json` must reside directly inside).
-3. Restart Home Assistant.
-
-### Configuration Guide
-
-Go to **Settings -> Devices & Services -> Add Integration** and search for **`ZhongHong Local VRF`**:
+1. **HACS / Marketplace (Recommended, requires `2026.9.0+`)**: Click **Open in HACS / Marketplace** at the top of this page (or add `https://github.com/elvin-li/zhonghong-local` as an **Integration**), download **ZhongHong Local VRF**, and restart Home Assistant. *(Manual: extract `zhonghong_local.zip` from [Releases](https://github.com/elvin-li/zhonghong-local/releases) into `custom_components/zhonghong_local/` and restart HA.)*
+2. Go to **Settings -> Devices & services -> Add Integration -> ZhongHong Local VRF**:
 
 | Field | Default | Description |
 | --- | --- | --- |
@@ -174,20 +195,19 @@ Go to **Settings -> Devices & Services -> Add Integration** and search for **`Zh
 | **Gateway Address (`gateway_addr`)** | `0` | `0` auto-detects gateway address byte (`0`, `1`, or `2`) during handshake |
 | **Unit Names (`unit_names`)** | Optional | One mapping per line (`1-1=Living Room AC`), with automatic `suggested_area` assignment |
 
-### Wire Protocol Overview (V2.37 + B17)
+### Quick FAQ (English)
 
-Every frame uses `gateway | function | control | count | payload... | checksum` (`checksum = sum(preceding_bytes) & 0xFF`):
+<details>
+<summary><strong>1. Why does a Mijia B19 gateway (<code>qdhkl.gateway.b19</code>, firmware <code>2.2.9_0001</code>) reply to ping yet fail with <code>cannot_connect</code>?</strong></summary>
 
-- **Gateway UID (UDP `43708`)**: `FF B0 00 00 00 00 AF` -> 16-byte hardware UID.
-- **Bus Presence**: `GW 50 02 FF FF FF CS` -> `count` × 3-byte records (`outdoor, indoor, online`: `0x01` online, `0x02` offline; authoritative gate for unit creation and pruning).
-- **Full Status**: `GW 50 FF FF FF FF CS` -> `count` × 10-byte records (`outdoor, indoor, power, target_c, mode, fan, room_c, error, swing, reserved`).
-- **OEM ASCII Faults (V2.37)**: `GW 50 04 FF FF FF CS` -> `count` × 10-byte records containing 8-byte ASCII fault strings.
-- **Control Commands**: `0x31` power, `0x32` target temp (`16–32`), `0x33` mode, `0x34` fan speed, `0x35` swing (echoed verbatim as a 7-byte ACK).
+B19 gateways use Xiaomi's encrypted `miio` (`UDP 54321`) or BLE Mesh protocol rather than ZhongHong `UDP 43708` / `TCP 9999`. Please use **[UniHome](https://github.com/elvin-li/unihome)** or Xiaomi Home instead.
+</details>
 
-### Troubleshooting
+<details>
+<summary><strong>2. How do I fix <code>cannot_connect</code> on a B17 or <code>HAIF-Hi32</code> gateway?</strong></summary>
 
-- **`cannot_connect`**: Verify LAN/VLAN reachability for `UDP 43708` / `TCP 9999`; disable any built-in YAML `zhong_hong` entry holding the single TCP `:9999` slot; confirm the hardware is not a B19 Mijia Wi-Fi/Mesh gateway or HTTP `:80` / Modbus `:502` OEM variant.
-- **Units showing `unavailable`**: The gateway's bus presence reply (`0x50/0x02`) reports that unit as offline/unpowered (`0x02`), and it returns online automatically once powered and communicating on RS-485.
+Allow `UDP 43708` and `TCP 9999` across VLANs, disable any built-in YAML `zhong_hong` entry holding the single TCP `:9999` slot, and leave `port = 0` and `gateway_addr = 0` for auto-detection.
+</details>
 
 ---
 
